@@ -117,9 +117,19 @@ func main() {
 		go bomb.DNSSEC(ctx, limiter, requestIP, requestPort)
 	case "dns":
 		log.Println("Mode:", mode)
-		log.Printf("DNS Server: %s:%d", requestIP, requestPort)
+		log.Printf("DNS Server: %s", hostPort(requestIP, requestPort))
 
 		go bomb.DNS(ctx, limiter, requestIP, requestPort)
+	case "tcp":
+		log.Println("Mode:", mode)
+		log.Printf("DNS Server: %s:%d", requestIP, requestPort)
+
+		go bomb.TCP(ctx, limiter, requestIP, requestPort)
+	case "tcpfake":
+		log.Println("Mode:", mode, "(raw TCP inject via", fakeIF+", no handshake)")
+		log.Printf("Target: %s", hostPort(requestIP, requestPort))
+
+		go bomb.TCPFake(ctx, limiter, requestIP, requestPort)
 	case "dot":
 		log.Println("Mode:", mode)
 		log.Printf("DNS Server: %s:%d", requestIP, requestPort)
@@ -194,6 +204,15 @@ func report(t1 time.Time, report *stress.StressReport, status int) {
 	fmt.Println("    NoAnswer:\t", report.RecvNoAnsCount.Load())
 	fmt.Println("    Timeout:\t", report.TimeoutCount.Load())
 	fmt.Println("    Other:\t", report.OtherCount.Load())
+}
+
+// hostPort joins an IP and port for display, wrapping IPv6 literals in brackets so
+// the port is unambiguous (e.g. [2001:db8::53]:53 rather than 2001:db8::53:53).
+func hostPort(ip string, port int) string {
+	if strings.Contains(ip, ":") {
+		return fmt.Sprintf("[%s]:%d", ip, port)
+	}
+	return fmt.Sprintf("%s:%d", ip, port)
 }
 
 // safeDiv returns a/b, or 0 when the result would be NaN or ±Inf (b == 0, as

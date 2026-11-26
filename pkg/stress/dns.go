@@ -39,6 +39,10 @@ func (b *Bomb) DNS(ctx context.Context, limiter *rate.Limiter, requestIP string,
 	var fakeFrames [][]byte
 	var fakeMaxLen int
 	fakeReady := false
+	// fakeBase6 is the -fip prefix when it's an IPv6 literal; fakeV6 then selects
+	// the IPv6 frame build/patch + compressible source generator instead of IPv4.
+	fakeBase6, fakeV6 := parseFakeIPv6(b.FakeIP)
+	dstIP := net.ParseIP(requestIP)
 	if b.FakeIF != "" {
 		srcMAC, errS := net.ParseMAC(b.FakeSourceMac)
 		dstMAC, errD := net.ParseMAC(b.FakeTargetMac)
@@ -47,11 +51,17 @@ func (b *Bomb) DNS(ctx context.Context, limiter *rate.Limiter, requestIP string,
 			log.Printf("fake: parse src MAC %q: %v", b.FakeSourceMac, errS)
 		case errD != nil:
 			log.Printf("fake: parse dst MAC %q: %v", b.FakeTargetMac, errD)
-		case startingFakeIP(b.FakeIP, 0) == nil:
-			log.Printf("fake: invalid -fip %q (need an IPv4 address)", b.FakeIP)
+		case !fakeV6 && startingFakeIP(b.FakeIP, 0) == nil:
+			log.Printf("fake: invalid -fip %q (need an IPv4 or IPv6 address)", b.FakeIP)
+		case fakeV6 && (dstIP == nil || dstIP.To4() != nil):
+			log.Printf("fake: -fip is IPv6 so -r %q must also be IPv6", requestIP)
 		default:
 			var err error
-			fakeFrames, fakeMaxLen, err = buildFakeFrames(prePacked, srcMAC, dstMAC, net.ParseIP(requestIP), requestPort)
+			if fakeV6 {
+				fakeFrames, fakeMaxLen, err = buildFakeFrames6(prePacked, srcMAC, dstMAC, dstIP, requestPort)
+			} else {
+				fakeFrames, fakeMaxLen, err = buildFakeFrames(prePacked, srcMAC, dstMAC, dstIP, requestPort)
+			}
 			if err != nil {
 				log.Printf("fake: build frames: %v", err)
 			} else {
@@ -97,8 +107,7 @@ func (b *Bomb) DNS(ctx context.Context, limiter *rate.Limiter, requestIP string,
 				}
 				defer handle.Close()
 
-				dstIP := net.ParseIP(requestIP)
-				srcIP := startingFakeIP(b.FakeIP, workerID)
+				srcIP := startingFakeIP(b.FakeIP, workerID) // IPv4 rotation state (unused on the v6 path)
 				scratch := make([]byte, fakeMaxLen)
 
 				batchSize := limiter.Burst()
@@ -111,19 +120,32 @@ func (b *Bomb) DNS(ctx context.Context, limiter *rate.Limiter, requestIP string,
 
 					for j := 0; j < count; j++ {
 						curr := i + j
+						srcPort := uint16(curr%50000 + 3000)
 
-						// Rotate the spoofed source IP; reset every /16 wrap and
-						// skip the target's own address.
-						if curr%65535 == 0 {
-							srcIP = startingFakeIP(b.FakeIP, workerID)
-						}
-						nextIPv4(srcIP)
-						if srcIP.Equal(dstIP) {
+						var frame []byte
+						if fakeV6 {
+							// Generate a ::-compressible spoofed source; skip the
+							// target's own address in the unlikely event of a collision.
+							sip := nextFakeIPv6(fakeBase6, workerID, curr)
+							if sip.Equal(dstIP) {
+								sip[15]++
+							}
+							frame = patchFakeFrame6(scratch, fakeFrames[curr%domainCount], sip, dstIP, srcPort)
+						} else {
+							// Rotate the spoofed source IP; reset every /16 wrap and
+							// skip the target's own address.
+							if curr%65535 == 0 {
+								srcIP = startingFakeIP(b.FakeIP, workerID)
+							}
 							nextIPv4(srcIP)
+							if srcIP.Equal(dstIP) {
+								nextIPv4(srcIP)
+							}
+							frame = patchFakeFrame(scratch, fakeFrames[curr%domainCount], srcIP, srcPort)
 						}
-
-						frame := patchFakeFrame(scratch, fakeFrames[curr%domainCount], srcIP, uint16(curr%50000+3000))
-						if err := handle.WritePacketData(frame); err != nil {
+						// sendFakeFrame retries on ENOBUFS (macOS/BSD small send queue)
+						// instead of dropping the packet; see fakesend.go.
+						if err := sendFakeFrame(handle, frame); err != nil {
 							log.Println("fake send:", err)
 						}
 					}

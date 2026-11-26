@@ -38,7 +38,7 @@ var (
 // (which inject their own -test.* flags) don't trip flag.Parse during init.
 func parseFlags() {
 	flag.BoolVar(&version, "v", false, "number of concurrency")
-	flag.StringVar(&mode, "m", "dot", "dot / doh / dns / dnssec / all")
+	flag.StringVar(&mode, "m", "dot", "dot / doh / dns / dnssec / tcp / tcpfake / all")
 	flag.IntVar(&replyWait, "wait", 1, "per-query reply timeout in seconds (how long to wait for each answer)")
 	flag.IntVar(&concurrency, "c", 1, "number of concurrency")
 	flag.IntVar(&totalRequest, "n", 1, "number of request")
@@ -52,7 +52,7 @@ func parseFlags() {
 
 	// Make
 	flag.StringVar(&fakeIF, "finet", "", "fake interface")
-	flag.StringVar(&fakeIP, "fip", "", "fake ip address")
+	flag.StringVar(&fakeIP, "fip", "", "fake source ip/prefix; IPv4 rotates, an IPv6 literal (e.g. 2001:db8::) selects the IPv6 path and generates ::-compressible sources (-r must match family)")
 	flag.StringVar(&fakeSourceMac, "fsmac", "", "fake source mac address (default: -finet interface MAC)")
 	flag.StringVar(&fakeTargetMac, "fdmac", "", "fake target mac address (default: -finet interface MAC; same-MAC frame is dropped at switch via split-horizon — good for self-target capture without upstream pollution)")
 
@@ -95,7 +95,7 @@ func parseFlags() {
 		fmt.Println("Example: dotbomb -m dot -c 10 -n 100 -r 8.8.8.8 -p 853 -f domains.txt")
 		fmt.Println("-v [Version]")
 		fmt.Println("-tps [TPS] <Number> Default: 30")
-		fmt.Println("-m [Mode] Default: dot, Option: dot / doh (POST) / dohg (GET) / dns / dnssec / all (fan out across DNS+DNSSEC+DoT+DoH)")
+		fmt.Println("-m [Mode] Default: dot, Option: dot / doh (POST) / dohg (GET) / dns / dnssec / tcp / tcpfake (raw TCP inject, no handshake; needs -finet) / all (fan out across DNS+DNSSEC+DoT+DoH)")
 		fmt.Println("-c [Concurrency] <Number>")
 		fmt.Println("-wait [Reply timeout] <Second>")
 		fmt.Println("-n [request] <Number>")
@@ -108,20 +108,40 @@ func parseFlags() {
 	}
 
 	switch mode {
-	case "dns", "dot", "doh", "dohg", "dnssec", "all":
+	case "dns", "dot", "doh", "dohg", "dnssec", "tcp", "tcpfake", "all":
 	default:
-		fmt.Println("-m [Mode] Default: dot, Option: dot / doh / dohg / dns / dnssec / all")
+		fmt.Println("-m [Mode] Default: dot, Option: dot / doh / dohg / dns / dnssec / tcp / tcpfake / all")
 		os.Exit(0)
 	}
 
-	if ignoreResponse && mode != "dns" {
-		fmt.Println("-ignore is only supported with -m dns")
+	// tcpfake is a raw pcap injector (no OS TCP stack), so it can only run on an
+	// interface: -finet (which requires -fip) plus -r as the spoofed frames' target.
+	if mode == "tcpfake" {
+		if fakeIF == "" {
+			fmt.Println("-m tcpfake requires -finet (raw TCP injection needs an interface); also -fip and -r")
+			os.Exit(0)
+		}
+		if requestIP == "" {
+			fmt.Println("-m tcpfake requires -r (the target IP written into the spoofed frames)")
+			os.Exit(0)
+		}
+		// -fip picks the address family (IPv6 literal -> IPv6 frames + ::-compressible
+		// sources); -r must be the same family since it's the frames' destination.
+		if fip, rip := net.ParseIP(fakeIP), net.ParseIP(requestIP); fip != nil && rip != nil &&
+			(fip.To4() == nil) != (rip.To4() == nil) {
+			fmt.Println("-fip and -r must be the same address family (both IPv4 or both IPv6)")
+			os.Exit(0)
+		}
+	}
+
+	if ignoreResponse && mode != "dns" && mode != "tcp" {
+		fmt.Println("-ignore is only supported with -m dns or -m tcp")
 		os.Exit(0)
 	}
 
 	if requestPort == 0 {
 		switch mode {
-		case "dns", "dnssec":
+		case "dns", "dnssec", "tcp", "tcpfake":
 			requestPort = 53
 		case "dot":
 			requestPort = 853
