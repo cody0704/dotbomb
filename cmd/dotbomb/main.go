@@ -30,10 +30,12 @@ func main() {
 		IgnoreResponse: ignoreResponse,
 		Inflight:       inflight,
 		// Fake
-		FakeIF:        fakeIF,
-		FakeIP:        fakeIP,
-		FakeSourceMac: fakeSourceMac,
-		FakeTargetMac: fakeTargetMac,
+		FakeIF:         fakeIF,
+		FakeIP:         fakeIP,
+		FakeSourceMac:  fakeSourceMac,
+		FakeTargetMac:  fakeTargetMac,
+		RandomFromIPv4: rfipv4,
+		RandomFromIPv6: rfipv6,
 	}
 
 	file, err := os.Open(domainFile)

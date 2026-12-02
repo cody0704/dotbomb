@@ -72,6 +72,12 @@ push harder.
            must then also be IPv6.
 -fsmac     source MAC
 -fdmac     destination MAC (next-hop gateway)
+-rfipv4    random spoofed source per packet over 1.0.0.0-10.254.254.254 (no 0/255
+           octet), instead of rotating from -fip. Fake UDP (-m dns) only; -fip not
+           needed; -r must be IPv4.
+-rfipv6    random spoofed source per packet, keeping the -fip IPv6 prefix and
+           randomising the host bits (not ::-compressible). Fake UDP (-m dns) only;
+           needs -fip + an IPv6 -r.
 ```
 
 `-m all` ignores `-p` and uses standard ports (53, 53, 853, 443). `-c` is per-protocol — total queries = `4 × c × n`.
@@ -290,6 +296,29 @@ $ sudo dotbomb -m dns -c 4 -n 1000 -tps 5000 -r 192.0.2.1 -f domains.txt \
 ```
 
 No replies are read in fake mode — the run completes when send count reaches `c × n`.
+
+#### Random source (`-rfipv4` / `-rfipv6`)
+
+By default the source IP rotates sequentially from `-fip`. For a fake UDP run
+(`-m dns`) you can instead draw a **random** source per packet:
+
+- `-rfipv4` — uniform over `1.0.0.0 – 10.254.254.254`, with every octet kept in
+  `1..254` (never `0` or `255`). `-fip` isn't needed; `-r` must be IPv4.
+- `-rfipv6` — keeps the `-fip` IPv6 prefix and randomises the whole host portion
+  (fully random, so *not* `::`-compressible — use a plain `-fip` prefix without a
+  flag for the compressible generator). Needs `-fip` and an IPv6 `-r`.
+
+The two are mutually exclusive and only affect the fake UDP path (`-m dns -finet`).
+
+```bash
+# random IPv4 source across 1.0.0.0–10.254.254.254
+$ sudo dotbomb -m dns -c 4 -n 1000000 -tps 5000 -r 192.0.2.1 -f domains.txt \
+    -finet eth0 -rfipv4 -fsmac aa:bb:cc:dd:ee:ff -fdmac 00:11:22:33:44:55
+
+# random IPv6 source under the 2001:db8::/32 prefix
+$ sudo dotbomb -m dns -c 4 -n 1000000 -tps 5000 -r 2001:db8::53 -f domains.txt \
+    -finet eth0 -fip 2001:db8:: -rfipv6 -fsmac aa:bb:cc:dd:ee:ff -fdmac 00:11:22:33:44:55
+```
 
 ### `-m tcpfake` (raw TCP inject, no handshake — for a mirror feed)
 

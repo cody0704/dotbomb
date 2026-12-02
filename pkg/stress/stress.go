@@ -42,6 +42,12 @@ type Bomb struct {
 	FakeIP         string // for dns - class b
 	FakeSourceMac  string // for dns - class b
 	FakeTargetMac  string // for dns - class b
+	// RandomFromIPv4 / RandomFromIPv6 (-rfipv4 / -rfipv6) make the fake UDP path
+	// (-m dns -finet) draw a random spoofed source per packet instead of rotating
+	// from -fip: v4 is uniform over 1.0.0.0–10.254.254.254 (no 0/255 octet), v6
+	// keeps the -fip prefix and randomises the host bits. Mutually exclusive.
+	RandomFromIPv4 bool
+	RandomFromIPv6 bool
 }
 
 type StressReport struct {
