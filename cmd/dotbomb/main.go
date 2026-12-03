@@ -24,9 +24,8 @@ func main() {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 
-	// Fake-source MACs. The source MAC is always the -finet interface's own MAC.
-	// The dst MAC is: an explicit -fdmac, the interface MAC for "self" (split-horizon
-	// self-capture), or auto-resolved from -r via ARP when -fdmac is omitted.
+	// Fake-source MACs (no flags): source MAC = the -finet interface's own MAC, dst
+	// MAC auto-resolved from -r (ARP for IPv4, NDP for IPv6; gateway when off-link).
 	srcMAC, dstMAC := resolveFakeMACs()
 
 	var bomb = stress.Bomb{
@@ -216,9 +215,8 @@ func report(t1 time.Time, report *stress.StressReport, status int) {
 
 // resolveFakeMACs returns the source and destination MACs for fake-source mode,
 // or ("", "") when -finet isn't set. The source MAC is always the interface's own
-// MAC. The destination MAC comes from -fdmac when given ("self" means the interface
-// MAC, for split-horizon self-capture), otherwise it is auto-resolved from -r via
-// ARP (the gateway's MAC when -r is off-link). A failure here is fatal — sending
+// MAC; the destination MAC is auto-resolved from -r (ARP for IPv4, NDP for IPv6 —
+// the default gateway's MAC when -r is off-link). A failure here is fatal: sending
 // frames with the wrong dst MAC would silently go nowhere.
 func resolveFakeMACs() (srcMAC, dstMAC string) {
 	if fakeIF == "" {
@@ -234,19 +232,12 @@ func resolveFakeMACs() (srcMAC, dstMAC string) {
 	}
 	srcMAC = iface.HardwareAddr.String()
 
-	switch fakeTargetMac {
-	case "":
-		mac, err := stress.ResolveTargetMAC(fakeIF, requestIP)
-		if err != nil {
-			log.Fatalf("fake: cannot auto-resolve dst MAC for %s on %s: %v", requestIP, fakeIF, err)
-		}
-		dstMAC = mac.String()
-		log.Printf("fake: dst MAC for %s -> %s (auto)", requestIP, dstMAC)
-	case "self":
-		dstMAC = srcMAC
-	default:
-		dstMAC = fakeTargetMac // validated as a MAC literal in parseFlags
+	mac, err := stress.ResolveTargetMAC(fakeIF, requestIP)
+	if err != nil {
+		log.Fatalf("fake: cannot resolve dst MAC for %s on %s: %v", requestIP, fakeIF, err)
 	}
+	dstMAC = mac.String()
+	log.Printf("fake: dst MAC for %s -> %s (auto)", requestIP, dstMAC)
 	return srcMAC, dstMAC
 }
 

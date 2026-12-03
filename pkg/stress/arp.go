@@ -25,19 +25,14 @@ func openProcRoute() (io.ReadCloser, error) {
 
 // ResolveTargetMAC finds the destination MAC to write into spoofed frames aimed
 // at targetIP and sent out ifName. If targetIP is on the interface's link it
-// ARPs the target directly; otherwise it ARPs the default gateway (the next
-// hop). IPv4 only — IPv6 would need NDP, which isn't implemented, so an IPv6
-// target returns an error telling the caller to pass -fdmac manually. Needs the
-// same root/cap_net_raw as the injector, since it opens a pcap handle.
+// resolves the target directly; otherwise it resolves the default gateway (the
+// next hop). IPv4 uses ARP, IPv6 uses NDP (see ndp.go). Needs the same
+// root/cap_net_raw as the injector, since it opens a pcap handle.
 func ResolveTargetMAC(ifName, targetIP string) (net.HardwareAddr, error) {
 	tip := net.ParseIP(targetIP)
 	if tip == nil {
 		return nil, fmt.Errorf("invalid target IP %q", targetIP)
 	}
-	if tip.To4() == nil {
-		return nil, fmt.Errorf("IPv6 target %s: NDP auto-resolution not implemented (pass -fdmac manually)", targetIP)
-	}
-	tip = tip.To4()
 
 	iface, err := net.InterfaceByName(ifName)
 	if err != nil {
@@ -47,16 +42,29 @@ func ResolveTargetMAC(ifName, targetIP string) (net.HardwareAddr, error) {
 		return nil, fmt.Errorf("interface %s has no MAC", ifName)
 	}
 
-	nextHop := tip
-	if !onLink(iface, tip) {
-		gw, err := defaultGateway(ifName)
+	if v4 := tip.To4(); v4 != nil {
+		nextHop := v4
+		if !onLink(iface, v4) {
+			gw, err := defaultGateway(ifName)
+			if err != nil {
+				return nil, fmt.Errorf("%s is off-link and IPv4 gateway lookup failed: %w", targetIP, err)
+			}
+			nextHop = gw
+		}
+		return arpResolve(iface, ifaceIPv4(iface), nextHop)
+	}
+
+	// IPv6 → NDP
+	t16 := tip.To16()
+	nextHop := t16
+	if !onLink(iface, t16) {
+		gw, err := defaultGatewayV6(ifName)
 		if err != nil {
-			return nil, fmt.Errorf("%s is off-link and gateway lookup failed: %w", targetIP, err)
+			return nil, fmt.Errorf("%s is off-link and IPv6 gateway lookup failed: %w", targetIP, err)
 		}
 		nextHop = gw
 	}
-
-	return arpResolve(iface, ifaceIPv4(iface), nextHop)
+	return ndpResolve(iface, nextHop)
 }
 
 // ifaceIPv4 returns the interface's first IPv4 address (for the ARP request's
@@ -86,7 +94,7 @@ func onLink(iface *net.Interface, ip net.IP) bool {
 
 // defaultGateway returns the IPv4 default-route gateway for ifName by reading the
 // Linux routing table (/proc/net/route). Returns an error on systems without it
-// (e.g. macOS), where the caller should fall back to a manual -fdmac.
+// (e.g. macOS), where the caller reports that it couldn't resolve the dst MAC.
 func defaultGateway(ifName string) (net.IP, error) {
 	f, err := openProcRoute()
 	if err != nil {
@@ -177,7 +185,7 @@ func arpResolve(iface *net.Interface, senderIP, target net.IP) (net.HardwareAddr
 			return mac, nil
 		}
 	}
-	return nil, errors.New("no ARP reply within 3s (pass -fdmac manually)")
+	return nil, errors.New("no ARP reply within 3s")
 }
 
 // buildARPRequest serializes a broadcast ARP "who-has target" request.

@@ -49,7 +49,7 @@ needs libpcap headers present.
 - `cmd/dotbomb/flag.go` — CLI flag parsing, validation, and default-port selection,
   exposed as `parseFlags()` (called from `main`, not `init()`, so test binaries don't
   trip `flag.Parse` on their own `-test.*` flags). All input validation lives here
-  (mode whitelist, fake mode requiring `-r` and validating `-fdmac`, `-ignore` only with
+  (mode whitelist, fake mode requiring `-r`, `-ignore` only with
   `-m dns` or `-m tcp`, `-m tcpfake` requiring `-finet` + `-fip` + `-r`, and — for
   tcpfake — `-fip`/`-r` being the same address family since an IPv6 `-fip` selects the
   IPv6 fake path; plus `-rfipv4`/`-rfipv6` (random spoofed source, fake UDP / `-m dns`
@@ -61,15 +61,19 @@ needs libpcap headers present.
 - `cmd/dotbomb/main.go` — orchestration: loads/validates the domain list, builds the
   rate limiter, computes `Expected`, launches one goroutine per transport, collects
   statuses, and prints the report. In fake mode it also resolves the frame MACs
-  (`resolveFakeMACs`): the source MAC is always the `-finet` interface's own MAC, and
-  the dst MAC is an explicit `-fdmac`, the interface MAC for `-fdmac self` (split-horizon
-  self-capture), or auto-resolved from `-r` via `stress.ResolveTargetMAC` (ARP) when
-  `-fdmac` is omitted — a resolution failure is fatal (wrong dst MAC = frames go nowhere).
-- `pkg/stress/arp.go` — `ResolveTargetMAC`: ARPs `-r` (or the default gateway when
-  `-r` is off-link, via `/proc/net/route`) out of `-finet` to find the dst MAC, using a
-  short-timeout pcap handle. IPv4 only (IPv6 would need NDP → errors out asking for a
-  manual `-fdmac`). Pure helpers (`onLink`, `parseDefaultGateway`, `hexLEtoIP`,
-  `buildARPRequest`) are unit-tested; the live ARP send/recv needs root + an interface.
+  (`resolveFakeMACs`) — there are no MAC flags: the source MAC is always the `-finet`
+  interface's own MAC, and the dst MAC is auto-resolved from `-r` via
+  `stress.ResolveTargetMAC`. A resolution failure is fatal (wrong dst MAC = frames go
+  nowhere); the resolved MAC is logged.
+- `pkg/stress/arp.go` + `pkg/stress/ndp.go` — `ResolveTargetMAC`: finds the dst MAC for
+  `-r` out of `-finet` (the target's own MAC when on-link, else the default gateway's).
+  IPv4 uses ARP (`arp.go`, gateway from `/proc/net/route`); IPv6 uses NDP — an ICMPv6
+  Neighbor Solicitation to the solicited-node multicast, reading the advertiser's MAC off
+  the Neighbor Advertisement (`ndp.go`, gateway from `/proc/net/ipv6_route`). Both use a
+  short-timeout pcap handle with a resend loop. Pure helpers (`onLink`,
+  `parseDefaultGateway`/`parseDefaultGatewayV6`, `hexLEtoIP`/`hexToIP6`, `buildARPRequest`,
+  `solicitedNodeMulticast`/`solicitedNodeMAC`, `buildNeighborSolicitation`) are
+  unit-tested; the live ARP/NDP send/recv needs root + an interface.
 - `pkg/stress/` — the engine. One file per transport (`dns.go`, `tcp.go`,
   `dnssec.go`, `dot.go`, `doh.go`) plus `stress.go` for shared state and helpers.
   `tcp.go` (DNS-over-TCP) mirrors `dot.go`'s structure — same routedns pipeline and

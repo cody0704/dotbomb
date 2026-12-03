@@ -27,11 +27,10 @@ var (
 	duration       time.Duration
 
 	// Fake
-	fakeIF        string
-	fakeIP        string
-	fakeTargetMac string
-	rfipv4        bool
-	rfipv6        bool
+	fakeIF string
+	fakeIP string
+	rfipv4 bool
+	rfipv6 bool
 )
 
 // parseFlags parses and validates CLI flags into the package-level vars. It is
@@ -54,7 +53,6 @@ func parseFlags() {
 	// Make
 	flag.StringVar(&fakeIF, "finet", "", "fake interface")
 	flag.StringVar(&fakeIP, "fip", "", "fake source ip/prefix; IPv4 rotates, an IPv6 literal (e.g. 2001:db8::) selects the IPv6 path and generates ::-compressible sources (-r must match family)")
-	flag.StringVar(&fakeTargetMac, "fdmac", "", "fake target MAC; omit to auto-resolve -r's MAC via ARP (gateway MAC if -r is off-link), \"self\" for the -finet interface MAC (split-horizon self-capture). Source MAC is always the interface MAC.")
 	flag.BoolVar(&rfipv4, "rfipv4", false, "random spoofed source over 1.0.0.0-10.254.254.254 per packet (fake UDP, -m dns); -fip not needed")
 	flag.BoolVar(&rfipv6, "rfipv6", false, "random spoofed source under the -fip IPv6 prefix per packet (fake UDP, -m dns)")
 
@@ -79,15 +77,9 @@ func parseFlags() {
 			fmt.Println("Fake need -r (the target IP written into the spoofed frames, also used to auto-resolve the dst MAC)")
 			os.Exit(0)
 		}
-		// The source MAC is always the -finet interface's own MAC (resolved in main).
-		// -fdmac is optional: empty auto-resolves -r's MAC via ARP (main), "self" uses
-		// the interface MAC (split-horizon self-capture), anything else is a MAC literal.
-		if fakeTargetMac != "" && fakeTargetMac != "self" {
-			if _, err := net.ParseMAC(fakeTargetMac); err != nil {
-				fmt.Printf("fake: -fdmac %q is not a MAC address (omit to auto-resolve, or \"self\" for the interface MAC)\n", fakeTargetMac)
-				os.Exit(0)
-			}
-		}
+		// MACs take no flags: the source MAC is always the -finet interface's own MAC,
+		// and the dst MAC is auto-resolved from -r (ARP for IPv4, NDP for IPv6; the
+		// default gateway's MAC when -r is off-link) — all handled in main.
 	} else if concurrency == 0 || totalRequest == 0 || requestIP == "" || mode == "" {
 		fmt.Println("Example: dotbomb -m dot -c 10 -n 100 -r 8.8.8.8 -p 853 -f domains.txt")
 		fmt.Println("-v [Version]")
