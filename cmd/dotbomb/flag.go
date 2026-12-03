@@ -29,7 +29,6 @@ var (
 	// Fake
 	fakeIF        string
 	fakeIP        string
-	fakeSourceMac string
 	fakeTargetMac string
 	rfipv4        bool
 	rfipv6        bool
@@ -55,8 +54,7 @@ func parseFlags() {
 	// Make
 	flag.StringVar(&fakeIF, "finet", "", "fake interface")
 	flag.StringVar(&fakeIP, "fip", "", "fake source ip/prefix; IPv4 rotates, an IPv6 literal (e.g. 2001:db8::) selects the IPv6 path and generates ::-compressible sources (-r must match family)")
-	flag.StringVar(&fakeSourceMac, "fsmac", "", "fake source mac address (default: -finet interface MAC)")
-	flag.StringVar(&fakeTargetMac, "fdmac", "", "fake target mac address (default: -finet interface MAC; same-MAC frame is dropped at switch via split-horizon — good for self-target capture without upstream pollution)")
+	flag.StringVar(&fakeTargetMac, "fdmac", "", "fake target MAC; omit to auto-resolve -r's MAC via ARP (gateway MAC if -r is off-link), \"self\" for the -finet interface MAC (split-horizon self-capture). Source MAC is always the interface MAC.")
 	flag.BoolVar(&rfipv4, "rfipv4", false, "random spoofed source over 1.0.0.0-10.254.254.254 per packet (fake UDP, -m dns); -fip not needed")
 	flag.BoolVar(&rfipv6, "rfipv6", false, "random spoofed source under the -fip IPv6 prefix per packet (fake UDP, -m dns)")
 
@@ -72,29 +70,22 @@ func parseFlags() {
 		// -rfipv4 draws a random source from a fixed range, so it doesn't need -fip;
 		// every other fake mode (including -rfipv6, which uses -fip as its prefix) does.
 		if fakeIP == "" && !rfipv4 {
-			fmt.Println("Fake need -finet -fip (or -rfipv4 for a random IPv4 source); -fsmac/-fdmac default to interface MAC")
+			fmt.Println("Fake need -finet -fip (or -rfipv4 for a random IPv4 source)")
 			os.Exit(0)
 		}
-		// Auto-fill MACs from the interface when not explicitly set. Defaulting
-		// both to the interface's own MAC means the switch sees DstMAC on the
-		// same port it learned from and drops via split-horizon — frames don't
-		// pollute upstream, but tcpdump on the interface still captures TX.
-		// For upstream targets, set -fdmac to the gateway MAC explicitly.
-		if fakeSourceMac == "" || fakeTargetMac == "" {
-			iface, err := net.InterfaceByName(fakeIF)
-			if err != nil {
-				fmt.Printf("Fake -finet %q lookup failed: %v\n", fakeIF, err)
-				os.Exit(1)
-			}
-			if len(iface.HardwareAddr) == 0 {
-				fmt.Printf("Fake -finet %q has no MAC; -fsmac/-fdmac required\n", fakeIF)
-				os.Exit(1)
-			}
-			if fakeSourceMac == "" {
-				fakeSourceMac = iface.HardwareAddr.String()
-			}
-			if fakeTargetMac == "" {
-				fakeTargetMac = iface.HardwareAddr.String()
+		// -r is the destination written into the spoofed frames; it's also what the
+		// dst MAC is auto-resolved from, so it's mandatory in fake mode.
+		if requestIP == "" {
+			fmt.Println("Fake need -r (the target IP written into the spoofed frames, also used to auto-resolve the dst MAC)")
+			os.Exit(0)
+		}
+		// The source MAC is always the -finet interface's own MAC (resolved in main).
+		// -fdmac is optional: empty auto-resolves -r's MAC via ARP (main), "self" uses
+		// the interface MAC (split-horizon self-capture), anything else is a MAC literal.
+		if fakeTargetMac != "" && fakeTargetMac != "self" {
+			if _, err := net.ParseMAC(fakeTargetMac); err != nil {
+				fmt.Printf("fake: -fdmac %q is not a MAC address (omit to auto-resolve, or \"self\" for the interface MAC)\n", fakeTargetMac)
+				os.Exit(0)
 			}
 		}
 	} else if concurrency == 0 || totalRequest == 0 || requestIP == "" || mode == "" {

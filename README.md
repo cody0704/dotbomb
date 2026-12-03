@@ -70,8 +70,10 @@ push harder.
            to avoid collisions). An IPv6 literal (e.g. 2001:db8::) switches the whole
            path to IPv6 and generates ::-compressible sources under that prefix; -r
            must then also be IPv6.
--fsmac     source MAC
--fdmac     destination MAC (next-hop gateway)
+-fdmac     destination MAC. Omit to auto-resolve -r's MAC via ARP (the default
+           gateway's MAC when -r is off-link); "self" uses the interface MAC
+           (split-horizon self-capture); or give a MAC literal. The source MAC is
+           always the -finet interface's own MAC (no flag).
 -rfipv4    random spoofed source per packet over 1.0.0.0-10.254.254.254 (no 0/255
            octet), instead of rotating from -fip. Fake UDP (-m dns) only; -fip not
            needed; -r must be IPv4.
@@ -290,9 +292,11 @@ Send:		 100
 
 Sends spoofed Ethernet+IPv4+UDP frames directly via libpcap (IPv6 too — see [IPv6 fake source](#ipv6-fake-source--fip-as-an-ipv6-prefix) below). Each worker uses its own pcap handle; source IP byte 2 is offset by workerID so workers don't collide. Requires root / `cap_net_raw,cap_net_admin`.
 
+**MACs are automatic.** The source MAC is always the `-finet` interface's own MAC. The destination MAC defaults to **auto-resolving `-r`'s MAC via ARP** (the default gateway's MAC when `-r` is off-link), so you normally pass neither. Use `-fdmac self` for the old split-horizon self-capture behaviour (dst = interface MAC, so the switch drops the frame and it never leaves the host — handy for local capture without polluting upstream), or `-fdmac <mac>` to set it explicitly. IPv6 targets don't support auto-resolve yet (NDP), so pass `-fdmac` manually for those.
+
 ```bash
 $ sudo dotbomb -m dns -c 4 -n 1000 -tps 5000 -r 192.0.2.1 -f domains.txt \
-    -finet eth0 -fip 10.1.0.1 -fsmac aa:bb:cc:dd:ee:ff -fdmac 00:11:22:33:44:55
+    -finet eth0 -fip 10.1.0.1
 ```
 
 No replies are read in fake mode — the run completes when send count reaches `c × n`.
@@ -313,11 +317,11 @@ The two are mutually exclusive and only affect the fake UDP path (`-m dns -finet
 ```bash
 # random IPv4 source across 1.0.0.0–10.254.254.254
 $ sudo dotbomb -m dns -c 4 -n 1000000 -tps 5000 -r 192.0.2.1 -f domains.txt \
-    -finet eth0 -rfipv4 -fsmac aa:bb:cc:dd:ee:ff -fdmac 00:11:22:33:44:55
+    -finet eth0 -rfipv4
 
 # random IPv6 source under the 2001:db8::/32 prefix
 $ sudo dotbomb -m dns -c 4 -n 1000000 -tps 5000 -r 2001:db8::53 -f domains.txt \
-    -finet eth0 -fip 2001:db8:: -rfipv6 -fsmac aa:bb:cc:dd:ee:ff -fdmac 00:11:22:33:44:55
+    -finet eth0 -fip 2001:db8:: -rfipv6
 ```
 
 ### `-m tcpfake` (raw TCP inject, no handshake — for a mirror feed)
@@ -345,7 +349,7 @@ capture would drop it). No replies are read; the run finishes when send count re
 
 ```bash
 $ sudo dotbomb -m tcpfake -c 4 -n 1000 -tps 5000 -r 192.0.2.1 -f domains.txt \
-    -finet eth0 -fip 10.1.0.1 -fsmac aa:bb:cc:dd:ee:ff -fdmac 00:11:22:33:44:55
+    -finet eth0 -fip 10.1.0.1
 ```
 
 ### IPv6 fake source (`-fip` as an IPv6 prefix)
@@ -363,14 +367,17 @@ value is written into the last 1–3 groups with the middle groups left zero —
 length (and thus the padding count) varies per query. Use a `/64`-ish prefix like
 `2001:db8::` for the cleanest, most-varied `::` output.
 
+IPv6 targets don't support dst-MAC auto-resolve yet (NDP), so pass `-fdmac` explicitly
+for the IPv6 examples:
+
 ```bash
 # fake UDP over IPv6 — e.g. to exercise :: zero-padding in a mirror-feed reassembler
 $ sudo dotbomb -m dns -c 4 -n 100000 -tps 5000 -r 2001:db8::53 -f domains.txt \
-    -finet eth0 -fip 2001:db8:: -fsmac aa:bb:cc:dd:ee:ff -fdmac 00:11:22:33:44:55
+    -finet eth0 -fip 2001:db8:: -fdmac 00:11:22:33:44:55
 
 # tcpfake over IPv6
 $ sudo dotbomb -m tcpfake -c 4 -n 100000 -tps 5000 -r 2001:db8::53 -f domains.txt \
-    -finet eth0 -fip 2001:db8:: -fsmac aa:bb:cc:dd:ee:ff -fdmac 00:11:22:33:44:55
+    -finet eth0 -fip 2001:db8:: -fdmac 00:11:22:33:44:55
 ```
 
 Sample generated sources for `-fip 2001:db8::`: `2001:db8::1`, `2001:db8::7c15:e94f`,

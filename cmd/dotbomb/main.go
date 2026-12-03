@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -23,6 +24,11 @@ func main() {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 
+	// Fake-source MACs. The source MAC is always the -finet interface's own MAC.
+	// The dst MAC is: an explicit -fdmac, the interface MAC for "self" (split-horizon
+	// self-capture), or auto-resolved from -r via ARP when -fdmac is omitted.
+	srcMAC, dstMAC := resolveFakeMACs()
+
 	var bomb = stress.Bomb{
 		Concurrency:    concurrency,
 		TotalRequest:   totalRequest,
@@ -32,8 +38,8 @@ func main() {
 		// Fake
 		FakeIF:         fakeIF,
 		FakeIP:         fakeIP,
-		FakeSourceMac:  fakeSourceMac,
-		FakeTargetMac:  fakeTargetMac,
+		FakeSourceMac:  srcMAC,
+		FakeTargetMac:  dstMAC,
 		RandomFromIPv4: rfipv4,
 		RandomFromIPv6: rfipv6,
 	}
@@ -206,6 +212,42 @@ func report(t1 time.Time, report *stress.StressReport, status int) {
 	fmt.Println("    NoAnswer:\t", report.RecvNoAnsCount.Load())
 	fmt.Println("    Timeout:\t", report.TimeoutCount.Load())
 	fmt.Println("    Other:\t", report.OtherCount.Load())
+}
+
+// resolveFakeMACs returns the source and destination MACs for fake-source mode,
+// or ("", "") when -finet isn't set. The source MAC is always the interface's own
+// MAC. The destination MAC comes from -fdmac when given ("self" means the interface
+// MAC, for split-horizon self-capture), otherwise it is auto-resolved from -r via
+// ARP (the gateway's MAC when -r is off-link). A failure here is fatal — sending
+// frames with the wrong dst MAC would silently go nowhere.
+func resolveFakeMACs() (srcMAC, dstMAC string) {
+	if fakeIF == "" {
+		return "", ""
+	}
+
+	iface, err := net.InterfaceByName(fakeIF)
+	if err != nil {
+		log.Fatalf("fake: -finet %q: %v", fakeIF, err)
+	}
+	if len(iface.HardwareAddr) == 0 {
+		log.Fatalf("fake: -finet %q has no MAC", fakeIF)
+	}
+	srcMAC = iface.HardwareAddr.String()
+
+	switch fakeTargetMac {
+	case "":
+		mac, err := stress.ResolveTargetMAC(fakeIF, requestIP)
+		if err != nil {
+			log.Fatalf("fake: cannot auto-resolve dst MAC for %s on %s: %v", requestIP, fakeIF, err)
+		}
+		dstMAC = mac.String()
+		log.Printf("fake: dst MAC for %s -> %s (auto)", requestIP, dstMAC)
+	case "self":
+		dstMAC = srcMAC
+	default:
+		dstMAC = fakeTargetMac // validated as a MAC literal in parseFlags
+	}
+	return srcMAC, dstMAC
 }
 
 // hostPort joins an IP and port for display, wrapping IPv6 literals in brackets so
