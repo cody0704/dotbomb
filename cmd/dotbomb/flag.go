@@ -27,10 +27,10 @@ var (
 	duration       time.Duration
 
 	// Fake
-	fakeIF        string
-	fakeIP        string
-	fakeSourceMac string
-	fakeTargetMac string
+	fakeIF string
+	fakeIP string
+	rfipv4 bool
+	rfipv6 bool
 )
 
 // parseFlags parses and validates CLI flags into the package-level vars. It is
@@ -38,7 +38,7 @@ var (
 // (which inject their own -test.* flags) don't trip flag.Parse during init.
 func parseFlags() {
 	flag.BoolVar(&version, "v", false, "number of concurrency")
-	flag.StringVar(&mode, "m", "dot", "dot / doh / dns / dnssec / all")
+	flag.StringVar(&mode, "m", "dot", "dot / doh / dns / dnssec / tcp / tcpfake / all")
 	flag.IntVar(&replyWait, "wait", 1, "per-query reply timeout in seconds (how long to wait for each answer)")
 	flag.IntVar(&concurrency, "c", 1, "number of concurrency")
 	flag.IntVar(&totalRequest, "n", 1, "number of request")
@@ -52,9 +52,9 @@ func parseFlags() {
 
 	// Make
 	flag.StringVar(&fakeIF, "finet", "", "fake interface")
-	flag.StringVar(&fakeIP, "fip", "", "fake ip address")
-	flag.StringVar(&fakeSourceMac, "fsmac", "", "fake source mac address (default: -finet interface MAC)")
-	flag.StringVar(&fakeTargetMac, "fdmac", "", "fake target mac address (default: -finet interface MAC; same-MAC frame is dropped at switch via split-horizon — good for self-target capture without upstream pollution)")
+	flag.StringVar(&fakeIP, "fip", "", "fake source ip/prefix; IPv4 rotates, an IPv6 literal (e.g. 2001:db8::) selects the IPv6 path and generates ::-compressible sources (-r must match family); optional custom prefix for -rfipv4/-rfipv6")
+	flag.BoolVar(&rfipv4, "rfipv4", false, "sequential spoofed IPv4 sweep per worker (<w>.0.0.1.. via nextIPv4, 15M cycle, fake UDP -m dns); -fip optional")
+	flag.BoolVar(&rfipv6, "rfipv6", false, "sequential spoofed IPv6 sweep per worker (2001:454e:c010:<w>::1.. via nextIPv6, 15M cycle, fake UDP -m dns); -fip optional")
 
 	flag.Parse()
 
@@ -65,37 +65,26 @@ func parseFlags() {
 
 	// check fake
 	if fakeIF != "" {
-		if fakeIP == "" {
-			fmt.Println("Fake need -finet -fip; -fsmac/-fdmac default to interface MAC")
+		// -rfipv4 and -rfipv6 both have built-in per-worker starting prefixes
+		// (modeled on radius-bomb), so neither requires -fip; other fake modes do.
+		if fakeIP == "" && !rfipv4 && !rfipv6 {
+			fmt.Println("Fake need -finet with -fip, -rfipv4, or -rfipv6")
 			os.Exit(0)
 		}
-		// Auto-fill MACs from the interface when not explicitly set. Defaulting
-		// both to the interface's own MAC means the switch sees DstMAC on the
-		// same port it learned from and drops via split-horizon — frames don't
-		// pollute upstream, but tcpdump on the interface still captures TX.
-		// For upstream targets, set -fdmac to the gateway MAC explicitly.
-		if fakeSourceMac == "" || fakeTargetMac == "" {
-			iface, err := net.InterfaceByName(fakeIF)
-			if err != nil {
-				fmt.Printf("Fake -finet %q lookup failed: %v\n", fakeIF, err)
-				os.Exit(1)
-			}
-			if len(iface.HardwareAddr) == 0 {
-				fmt.Printf("Fake -finet %q has no MAC; -fsmac/-fdmac required\n", fakeIF)
-				os.Exit(1)
-			}
-			if fakeSourceMac == "" {
-				fakeSourceMac = iface.HardwareAddr.String()
-			}
-			if fakeTargetMac == "" {
-				fakeTargetMac = iface.HardwareAddr.String()
-			}
+		// -r is the destination written into the spoofed frames; it's also what the
+		// dst MAC is auto-resolved from, so it's mandatory in fake mode.
+		if requestIP == "" {
+			fmt.Println("Fake need -r (the target IP written into the spoofed frames, also used to auto-resolve the dst MAC)")
+			os.Exit(0)
 		}
+		// MACs take no flags: the source MAC is always the -finet interface's own MAC,
+		// and the dst MAC is auto-resolved from -r (ARP for IPv4, NDP for IPv6; the
+		// default gateway's MAC when -r is off-link) — all handled in main.
 	} else if concurrency == 0 || totalRequest == 0 || requestIP == "" || mode == "" {
 		fmt.Println("Example: dotbomb -m dot -c 10 -n 100 -r 8.8.8.8 -p 853 -f domains.txt")
 		fmt.Println("-v [Version]")
 		fmt.Println("-tps [TPS] <Number> Default: 30")
-		fmt.Println("-m [Mode] Default: dot, Option: dot / doh (POST) / dohg (GET) / dns / dnssec / all (fan out across DNS+DNSSEC+DoT+DoH)")
+		fmt.Println("-m [Mode] Default: dot, Option: dot / doh (POST) / dohg (GET) / dns / dnssec / tcp / tcpfake (raw TCP inject, no handshake; needs -finet) / all (fan out across DNS+DNSSEC+DoT+DoH)")
 		fmt.Println("-c [Concurrency] <Number>")
 		fmt.Println("-wait [Reply timeout] <Second>")
 		fmt.Println("-n [request] <Number>")
@@ -108,20 +97,95 @@ func parseFlags() {
 	}
 
 	switch mode {
-	case "dns", "dot", "doh", "dohg", "dnssec", "all":
+	case "dns", "dot", "doh", "dohg", "dnssec", "tcp", "tcpfake", "all":
 	default:
-		fmt.Println("-m [Mode] Default: dot, Option: dot / doh / dohg / dns / dnssec / all")
+		fmt.Println("-m [Mode] Default: dot, Option: dot / doh / dohg / dns / dnssec / tcp / tcpfake / all")
 		os.Exit(0)
 	}
 
-	if ignoreResponse && mode != "dns" {
-		fmt.Println("-ignore is only supported with -m dns")
+	// tcpfake is a raw pcap injector (no OS TCP stack), so it can only run on an
+	// interface: -finet (which requires -fip) plus -r as the spoofed frames' target.
+	if mode == "tcpfake" {
+		if fakeIF == "" {
+			fmt.Println("-m tcpfake requires -finet (raw TCP injection needs an interface); also -fip and -r")
+			os.Exit(0)
+		}
+		if requestIP == "" {
+			fmt.Println("-m tcpfake requires -r (the target IP written into the spoofed frames)")
+			os.Exit(0)
+		}
+		// -fip picks the address family (IPv6 literal -> IPv6 frames + ::-compressible
+		// sources); -r must be the same family since it's the frames' destination.
+		if fip, rip := net.ParseIP(fakeIP), net.ParseIP(requestIP); fip != nil && rip != nil &&
+			(fip.To4() == nil) != (rip.To4() == nil) {
+			fmt.Println("-fip and -r must be the same address family (both IPv4 or both IPv6)")
+			os.Exit(0)
+		}
+	}
+
+	// -rfipv4/-rfipv6 sweep spoofed sources per worker using radius-bomb's
+	// nextIPv4/nextIPv6 on the fake UDP path. They are mutually exclusive,
+	// require -finet + -r, only apply to -m dns, and match -r's address family.
+	// -fip is optional for both (if provided, it supplies a custom starting prefix
+	// and must match the chosen address family).
+	if rfipv4 || rfipv6 {
+		switch {
+		case rfipv4 && rfipv6:
+			fmt.Println("-rfipv4 and -rfipv6 are mutually exclusive (pick one address family)")
+			os.Exit(0)
+		case fakeIF == "":
+			fmt.Println("-rfipv4/-rfipv6 need -finet (a spoofed source sweep is only for the fake path)")
+			os.Exit(0)
+		case mode != "dns":
+			fmt.Println("-rfipv4/-rfipv6 are only supported with -m dns")
+			os.Exit(0)
+		}
+		rip := net.ParseIP(requestIP)
+		if rip == nil {
+			fmt.Println("-rfipv4/-rfipv6 need -r (the target IP written into the spoofed frames)")
+			os.Exit(0)
+		}
+		if rfipv4 {
+			if rip.To4() == nil {
+				fmt.Println("-rfipv4 needs an IPv4 -r target")
+				os.Exit(0)
+			}
+			if fakeIP != "" {
+				if ip := net.ParseIP(fakeIP); ip == nil || ip.To4() == nil {
+					fmt.Println("-rfipv4 with -fip needs an IPv4 source address (e.g. 10.0.0.0)")
+					os.Exit(0)
+				}
+			}
+		}
+		if rfipv6 {
+			if rip.To4() != nil {
+				fmt.Println("-rfipv6 needs an IPv6 -r target")
+				os.Exit(0)
+			}
+			if fakeIP != "" {
+				if ip := net.ParseIP(fakeIP); ip == nil || ip.To4() != nil {
+					fmt.Println("-rfipv6 with -fip needs an IPv6 source prefix (e.g. 2001:db8::)")
+					os.Exit(0)
+				}
+			}
+		}
+	} else if fakeIF != "" && fakeIP != "" {
+		// Standalone -fip in fake mode: source and target must share address family.
+		if fip, rip := net.ParseIP(fakeIP), net.ParseIP(requestIP); fip != nil && rip != nil &&
+			(fip.To4() == nil) != (rip.To4() == nil) {
+			fmt.Println("-fip and -r must be the same address family (both IPv4 or both IPv6)")
+			os.Exit(0)
+		}
+	}
+
+	if ignoreResponse && mode != "dns" && mode != "tcp" {
+		fmt.Println("-ignore is only supported with -m dns or -m tcp")
 		os.Exit(0)
 	}
 
 	if requestPort == 0 {
 		switch mode {
-		case "dns", "dnssec":
+		case "dns", "dnssec", "tcp", "tcpfake":
 			requestPort = 53
 		case "dot":
 			requestPort = 853

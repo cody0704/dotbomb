@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"net"
 	"os"
 	"os/signal"
 	"strings"
@@ -23,6 +24,10 @@ func main() {
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGQUIT)
 
+	// Fake-source MACs (no flags): source MAC = the -finet interface's own MAC, dst
+	// MAC auto-resolved from -r (ARP for IPv4, NDP for IPv6; gateway when off-link).
+	srcMAC, dstMAC := resolveFakeMACs()
+
 	var bomb = stress.Bomb{
 		Concurrency:    concurrency,
 		TotalRequest:   totalRequest,
@@ -30,10 +35,12 @@ func main() {
 		IgnoreResponse: ignoreResponse,
 		Inflight:       inflight,
 		// Fake
-		FakeIF:        fakeIF,
-		FakeIP:        fakeIP,
-		FakeSourceMac: fakeSourceMac,
-		FakeTargetMac: fakeTargetMac,
+		FakeIF:         fakeIF,
+		FakeIP:         fakeIP,
+		FakeSourceMac:  srcMAC,
+		FakeTargetMac:  dstMAC,
+		RandomFromIPv4: rfipv4,
+		RandomFromIPv6: rfipv6,
 	}
 
 	file, err := os.Open(domainFile)
@@ -86,12 +93,13 @@ func main() {
 
 	t1 := time.Now() // get current time
 
-	// TPS 限制. burst 跟著 tps 走 (上限 stress.MaxBatch, 下限 1): burst 太大會讓
-	// 低 tps 的 run 把整批額度一次用光、瞬間打完 (例如 -timeout 10s -tps 3 只跑 0.2s);
-	// 各 transport 以 limiter.Burst() 當送出批量, 確保 WaitN(batch) 不會超過 burst
-	// 而被 rate limiter 直接放行. 平均速率仍由 rate.Limit 決定.
-	var ctx = context.Background()
-	limiter := rate.NewLimiter(rate.Limit(interval), min(stress.MaxBatch, max(1, interval)))
+	// TPS 限制. burst 控制在 ~10ms 流量 (上限 stress.MaxBatch, 下限 1):
+	// 低 tps 時 burst 很小避免瞬間把整批額度打光 (例如 -timeout 10s -tps 3);
+	// 高 tps 時 burst 達 MaxBatch (256), 大幅降低 WaitN 鎖競爭與批次送出 syscall 次數.
+	// 各 transport 以 limiter.Burst() 當送出批量, 確保 WaitN(batch) 不會超過 burst.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	limiter := rate.NewLimiter(rate.Limit(interval), rateBurst(interval))
 
 	// Expected 是 recv 端要累積的「成果數」(Ans/NoAns/Timeout/Other 加總),
 	// 同時也是 SignalDone 的觸發門檻. 單 mode = C*T; -m all 因為四個 protocol
@@ -117,9 +125,19 @@ func main() {
 		go bomb.DNSSEC(ctx, limiter, requestIP, requestPort)
 	case "dns":
 		log.Println("Mode:", mode)
-		log.Printf("DNS Server: %s:%d", requestIP, requestPort)
+		log.Printf("DNS Server: %s", hostPort(requestIP, requestPort))
 
 		go bomb.DNS(ctx, limiter, requestIP, requestPort)
+	case "tcp":
+		log.Println("Mode:", mode)
+		log.Printf("DNS Server: %s:%d", requestIP, requestPort)
+
+		go bomb.TCP(ctx, limiter, requestIP, requestPort)
+	case "tcpfake":
+		log.Println("Mode:", mode, "(raw TCP inject via", fakeIF+", no handshake)")
+		log.Printf("Target: %s", hostPort(requestIP, requestPort))
+
+		go bomb.TCPFake(ctx, limiter, requestIP, requestPort)
 	case "dot":
 		log.Println("Mode:", mode)
 		log.Printf("DNS Server: %s:%d", requestIP, requestPort)
@@ -147,7 +165,17 @@ func main() {
 	for range statusN {
 		select {
 		case <-sigChan:
+			cancel()
 			report(t1, &stress.Result, 2)
+			// In fake mode, let workers close their AF_PACKET rings in parallel
+			// so Linux RCU coalesces all synchronize_net() calls into a single
+			// grace period (~15ms) instead of closing them serially in exit_files().
+			if fakeIF != "" {
+				select {
+				case <-stress.DoneChan:
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
 			return
 		case s := <-stress.StatusChan:
 			if s > combined {
@@ -194,6 +222,51 @@ func report(t1 time.Time, report *stress.StressReport, status int) {
 	fmt.Println("    NoAnswer:\t", report.RecvNoAnsCount.Load())
 	fmt.Println("    Timeout:\t", report.TimeoutCount.Load())
 	fmt.Println("    Other:\t", report.OtherCount.Load())
+}
+
+// resolveFakeMACs returns the source and destination MACs for fake-source mode,
+// or ("", "") when -finet isn't set. The source MAC is always the interface's own
+// MAC; the destination MAC is auto-resolved from -r (ARP for IPv4, NDP for IPv6 —
+// the default gateway's MAC when -r is off-link). A failure here is fatal: sending
+// frames with the wrong dst MAC would silently go nowhere.
+func resolveFakeMACs() (srcMAC, dstMAC string) {
+	if fakeIF == "" {
+		return "", ""
+	}
+
+	iface, err := net.InterfaceByName(fakeIF)
+	if err != nil {
+		log.Fatalf("fake: -finet %q: %v", fakeIF, err)
+	}
+	if len(iface.HardwareAddr) == 0 {
+		log.Fatalf("fake: -finet %q has no MAC", fakeIF)
+	}
+	srcMAC = iface.HardwareAddr.String()
+
+	mac, err := stress.ResolveTargetMAC(fakeIF, requestIP)
+	if err != nil {
+		log.Fatalf("fake: cannot resolve dst MAC for %s on %s: %v", requestIP, fakeIF, err)
+	}
+	dstMAC = mac.String()
+	log.Printf("fake: dst MAC for %s -> %s (auto)", requestIP, dstMAC)
+	return srcMAC, dstMAC
+}
+
+// hostPort joins an IP and port for display, wrapping IPv6 literals in brackets so
+// the port is unambiguous (e.g. [2001:db8::53]:53 rather than 2001:db8::53:53).
+func hostPort(ip string, port int) string {
+	if strings.Contains(ip, ":") {
+		return fmt.Sprintf("[%s]:%d", ip, port)
+	}
+	return fmt.Sprintf("%s:%d", ip, port)
+}
+
+// rateBurst sizes the token-bucket burst (and per-worker send batch) to roughly
+// 10ms of traffic, clamped to [1, stress.MaxBatch]. Low TPS stays smooth (no
+// big upfront burst that ruins -timeout), while high TPS batches up to MaxBatch
+// frames per syscall / limiter acquisition.
+func rateBurst(tps int) int {
+	return min(stress.MaxBatch, max(1, tps/100))
 }
 
 // safeDiv returns a/b, or 0 when the result would be NaN or ±Inf (b == 0, as

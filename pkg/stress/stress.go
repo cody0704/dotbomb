@@ -42,6 +42,13 @@ type Bomb struct {
 	FakeIP         string // for dns - class b
 	FakeSourceMac  string // for dns - class b
 	FakeTargetMac  string // for dns - class b
+	// RandomFromIPv4 / RandomFromIPv6 (-rfipv4 / -rfipv6) make the fake UDP path
+	// (-m dns -finet) sweep spoofed sources per worker using radius-bomb's
+	// nextIPv4 / nextIPv6 (wrapping every 15,000,000 packets): v4 defaults to
+	// <worker+1>.0.0.0, v6 defaults to 2001:454e:c010:<worker+1>::0, and an
+	// optional -fip overrides the starting prefix. Mutually exclusive.
+	RandomFromIPv4 bool
+	RandomFromIPv6 bool
 }
 
 type StressReport struct {
@@ -74,10 +81,11 @@ func (r *StressReport) MaybeSignalDone(expected uint64) {
 }
 
 // MaxBatch is the largest n any protocol passes to rate.Limiter.WaitN.
-// main uses it as a burst floor — rate.Limiter.WaitN(n) returns immediately
-// with an error when n > burst, which silently bypasses the TPS limit.
-// Keep this >= every batchSize constant in dns.go / dnssec.go / dot.go / doh.go.
-const MaxBatch = 100
+// main uses it as the upper bound for burst/batch size — rate.Limiter.WaitN(n)
+// returns immediately with an error when n > burst, which silently bypasses the
+// TPS limit. Sized to 256 (well below Linux sendmmsg UIO_MAXIOV=1024) to cut
+// syscall and limiter-lock overhead at high TPS (600k+).
+const MaxBatch = 256
 
 var Result StressReport
 

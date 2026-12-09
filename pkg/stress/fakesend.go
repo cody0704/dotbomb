@@ -3,10 +3,59 @@ package stress
 import (
 	"encoding/binary"
 	"net"
+	"runtime"
+	"strings"
+	"time"
 
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
+	"github.com/gopacket/gopacket/pcap"
 )
+
+// fakeSendBudget bounds how long sendFakeFrame keeps retrying one ENOBUFS'd
+// packet before giving up and returning the error. The interface output queue
+// normally drains in microseconds, so this ceiling is only reached if the NIC
+// is genuinely wedged.
+const fakeSendBudget = 100 * time.Millisecond
+
+// sendFakeFrame writes one frame via pcap, absorbing the ENOBUFS ("No buffer
+// space available") that macOS/BSD return when the interface output queue fills
+// up — a fast pcap injector easily outruns the small BSD send queue (Linux, with
+// its larger NIC queues, rarely hits this). Rather than drop the packet (silent
+// loss + a log line per packet), it yields/backs off until the queue drains,
+// which also self-paces the sender to the NIC's real throughput. Returns nil once
+// the frame is sent, the underlying error on any non-ENOBUFS failure, or the
+// ENOBUFS error if the queue stays full for the whole fakeSendBudget.
+func sendFakeFrame(handle *pcap.Handle, frame []byte) error {
+	var waited time.Duration
+	for spins := 0; ; spins++ {
+		err := handle.WritePacketData(frame)
+		if err == nil {
+			return nil
+		}
+		if !isNoBufferSpace(err) {
+			return err
+		}
+		// Absorb short stalls by yielding (no syscall; the queue usually drains
+		// in µs); escalate to a real sleep only if it stays full.
+		if spins < 256 {
+			runtime.Gosched()
+			continue
+		}
+		if waited >= fakeSendBudget {
+			return err
+		}
+		time.Sleep(100 * time.Microsecond)
+		waited += 100 * time.Microsecond
+	}
+}
+
+// isNoBufferSpace reports whether err is the ENOBUFS pcap returns on a full
+// interface output queue. gopacket surfaces it as a plain pcap_geterr string
+// (not a typed syscall.Errno), so a substring match is the only option.
+func isNoBufferSpace(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "No buffer space available")
+}
 
 // Fixed byte offsets within a fake frame: Ethernet(14) + IPv4 header(20, no
 // options) + UDP(8). The fake path emits exactly this shape, so the per-packet

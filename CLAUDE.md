@@ -5,10 +5,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## What this is
 
 `dotbomb` is a DNS stress-test CLI. It drives load against a target resolver over
-five transports — plain DNS (UDP), DNSSEC, DoT, DoH (POST/GET) — plus a `-m all`
-fan-out and an optional libpcap-based fake-source mode that emits spoofed
-Ethernet+IPv4+UDP frames. See `README.md` for the full flag reference and example
-invocations.
+several transports — plain DNS (UDP), DNS-over-TCP, DNSSEC, DoT, DoH (POST/GET) —
+plus a `-m all` fan-out and an optional libpcap-based fake-source mode that emits
+spoofed Ethernet+IPv4/IPv6+UDP frames. See `README.md` for the full flag reference and
+example invocations.
 
 Naming gotcha: the Go module is `github.com/acom-networks/dnsbomb`, the binary and
 tool are `dotbomb`, and the Makefile macOS target is spelled `drawin` (intentional —
@@ -49,16 +49,80 @@ needs libpcap headers present.
 - `cmd/dotbomb/flag.go` — CLI flag parsing, validation, and default-port selection,
   exposed as `parseFlags()` (called from `main`, not `init()`, so test binaries don't
   trip `flag.Parse` on their own `-test.*` flags). All input validation lives here
-  (mode whitelist, fake-mode MAC auto-fill from the interface, `-ignore` only with
-  `-m dns`). Duration mode (`-timeout 5m`, distinct from the per-query `-wait`) is sugar:
+  (mode whitelist, fake mode requiring `-r`, `-ignore` only with
+  `-m dns` or `-m tcp`, `-m tcpfake` requiring `-finet` + `-fip` + `-r`, and — for
+  tcpfake — `-fip`/`-r` being the same address family since an IPv6 `-fip` selects the
+  IPv6 fake path; plus `-rfipv4`/`-rfipv6` (sequential spoofed-source sweep modeled on
+  `radius-bomb`'s `nextIPv4`/`nextIPv6`, fake UDP / `-m dns` only) being mutually
+  exclusive and matching `-r`'s family, with `-fip` optional for both as a custom prefix). Duration mode (`-timeout 5m`, distinct from the per-query `-wait`) is sugar:
   `queriesPerWorker` derives `-n` from `tps × duration ÷ (protocols × c)`, so the
   normal count-based run lasts ~`-timeout`; it requires `-tps` (the count can't be
   derived otherwise) and overrides `-n`.
 - `cmd/dotbomb/main.go` — orchestration: loads/validates the domain list, builds the
   rate limiter, computes `Expected`, launches one goroutine per transport, collects
-  statuses, and prints the report.
-- `pkg/stress/` — the engine. One file per transport (`dns.go`, `dnssec.go`,
-  `dot.go`, `doh.go`) plus `stress.go` for shared state and helpers.
+  statuses, and prints the report. In fake mode it also resolves the frame MACs
+  (`resolveFakeMACs`) — there are no MAC flags: the source MAC is always the `-finet`
+  interface's own MAC, and the dst MAC is auto-resolved from `-r` via
+  `stress.ResolveTargetMAC`. A resolution failure is fatal (wrong dst MAC = frames go
+  nowhere); the resolved MAC is logged.
+- `pkg/stress/arp.go` + `pkg/stress/ndp.go` — `ResolveTargetMAC`: finds the dst MAC for
+  `-r` out of `-finet` (the target's own MAC when on-link, else the default gateway's).
+  IPv4 uses ARP (`arp.go`, gateway from `/proc/net/route`); IPv6 uses NDP — an ICMPv6
+  Neighbor Solicitation to the solicited-node multicast, reading the advertiser's MAC off
+  the Neighbor Advertisement (`ndp.go`, gateway from `/proc/net/ipv6_route`). Both use a
+  short-timeout pcap handle with a resend loop. Pure helpers (`onLink`,
+  `parseDefaultGateway`/`parseDefaultGatewayV6`, `hexLEtoIP`/`hexToIP6`, `buildARPRequest`,
+  `solicitedNodeMulticast`/`solicitedNodeMAC`, `buildNeighborSolicitation`) are
+  unit-tested; the live ARP/NDP send/recv needs root + an interface.
+- `pkg/stress/` — the engine. One file per transport (`dns.go`, `tcp.go`,
+  `dnssec.go`, `dot.go`, `doh.go`) plus `stress.go` for shared state and helpers.
+  `tcp.go` (DNS-over-TCP) mirrors `dot.go`'s structure — same routedns pipeline and
+  per-worker `inflight` fan-out — but uses `rdns.NewDNSClient(..., "tcp", ...)`
+  instead of a TLS client, so it's a synchronous request→response transport. Under
+  `-ignore` it can't use that pipeline (which blocks per query waiting for a reply),
+  so it switches to a send-only path (`tcpSendOnly`) that writes length-prefixed
+  frames and finishes send-driven — with a `WaitGroup` watcher firing `SignalDone`
+  when all workers exit, so a refused connection can't hang `main` on `DoneChan`
+  (same safety net as `dns.go`'s `fakeWG`).
+- `pkg/stress/tcpfake.go` — the no-handshake TCP injector (`-m tcpfake`), the
+  DNS-over-TCP analogue of `dns.go`'s fake-source UDP path. It crafts raw
+  Ethernet+IPv4+TCP frames with gopacket and injects via pcap, bypassing the OS TCP
+  stack — nothing is dialed, so unlike `-m tcp -ignore` (which still does a real
+  `DialTCP` handshake) no kernel TCP state is touched. Per query it emits the full
+  client half of a handshake — `SYN`, `ACK`, then a `PSH+ACK` carrying the
+  length-prefixed DNS message — with fabricated per-flow seq/ack (`isn = workerID<<24 ^
+  curr*2654435761`, `ack = isn ^ 0x5a5a5a5a`) sharing one spoofed `(src IP, src port)`
+  4-tuple so a mirror-feed reassembler groups them into one flow. Use case: feeding a
+  service that consumes tapped/mirrored traffic. Reuses the fake-UDP helpers
+  (`startingFakeIP`/`nextIPv4` for source rotation, `sendFakeFrame` for ENOBUFS retry,
+  `fakeWG` for the early-exit `SignalDone`). Two checksum gotchas, both handled in
+  `patchFakeTCPFrame`: (1) the TCP checksum is **mandatory** on IPv4 (a 0 checksum is
+  invalid — unlike the UDP fake path, which legally leaves it 0), so it's recomputed
+  per packet over the pseudo-header; (2) gopacket pads short frames (the payload-less
+  SYN/ACK) up to the 60-byte Ethernet minimum, so the TCP segment length for the
+  checksum must come from the IPv4 total-length field (offset 16), **not** `len(dst[34:])`,
+  or the pad bytes overstate the pseudo-header length and corrupt the checksum.
+  `SendCount` counts queries, not packets (one query = 3 frames), so `Expected = C*n`
+  is unchanged. `TestFakeTCPFrameRoundTrip` parses each crafted frame back and validates
+  both checksums without a live interface.
+- `pkg/stress/fakev6.go` — the IPv6 counterparts of **both** fake paths, selected by
+  address family: when `-fip` is an IPv6 literal (`parseFakeIPv6`), `dns.go` and
+  `tcpfake.go` switch to `buildFakeFrames6`/`patchFakeFrame6` (UDP) and
+  `buildFakeTCPFrames6`/`patchFakeTCPFrame6` (TCP), and `-r` must match family. Two IPv6
+  facts drive this file: (1) IPv6 has **no header checksum**, but the L4 checksum is
+  **mandatory** — `checksum6` computes it over the IPv6 pseudo-header for both UDP and
+  TCP; a computed-0 UDP checksum is sent as `0xFFFF` (0 means "none", illegal on IPv6),
+  while a 0 TCP checksum is left as-is (valid). Same pad-safe trick as the IPv4 TCP path:
+  the L4 segment length comes from the IPv6 payload-length field (offset 18), not
+  `len(dst[54:])`. (2) The spoofed source is generated **`::`-compressible** by
+  `nextFakeIPv6`, not random: it keeps the `-fip` prefix and writes a rotating value into
+  the last 1–3 groups (`fakeV6TailGroups`) with the middle groups zero, so the `::` run
+  length varies per query — the point is to exercise a downstream reassembler's
+  zero-group expansion, which a random 128-bit source (no zero run) never would. The IPv4
+  paths are untouched; the worker loops in `dns.go`/`tcpfake.go` branch on `fakeV6` per
+  packet (`tcpfake.go`'s `patchTCPFlow` dispatches the SYN/ACK/data patch by family).
+  `TestFakeUDP6FrameRoundTrip`/`TestFakeTCP6FrameRoundTrip` validate the IPv6 checksums
+  and `TestNextFakeIPv6Compressible` the generator, all without a live interface.
 - `test/` — standalone manual helper servers (a TLS listener, an HTTPS `/dns-query`
   handler, a raw pcap sender) used for hand-testing against localhost. These are
   `package main` programs, **not** Go unit tests.
@@ -116,16 +180,15 @@ a data race when many receivers reset one shared timer. Send-driven modes
 ### Rate limiting
 
 A single `golang.org/x/time/rate.Limiter` is shared across all workers. `main` sets
-its **burst** to `min(stress.MaxBatch, max(1, tps))` — it tracks `tps` (capped at
-`MaxBatch`, floored at 1) rather than being a flat 100. This matters: the burst is the
-size of the initial token bucket, so a burst larger than the whole run lets every
-query drain instantly and the rate limit never engages (a flat-100 burst made
-`-timeout 10s -tps 3` finish in 0.2s instead of 10s). Every transport uses
-`limiter.Burst()` as its send batch size and calls `WaitN(batch)` **before** sending,
-so the request never exceeds the burst (which would make `WaitN` error and silently
-bypass the limit) and send-driven completion reflects the paced timeline. `MaxBatch`
-is now just the cap on burst/batch size; keep any per-transport wait sized by
-`limiter.Burst()`, not a hardcoded constant.
+its **burst** via `rateBurst(tps) = clamp(tps/100, 1, stress.MaxBatch)` (~10ms of
+traffic, capped at `MaxBatch = 256`, floored at 1). This keeps low-TPS runs smooth
+(a flat large burst would let `-timeout 10s -tps 3` drain immediately) while letting
+high-TPS runs (600k+) batch up to 256 frames per syscall and limiter lock. Every
+transport uses `limiter.Burst()` as its send batch size and calls `WaitN(batch)`
+**before** sending, so the request never exceeds the burst (which would make `WaitN`
+error and silently bypass the limit) and send-driven completion reflects the paced
+timeline. Keep any per-transport wait sized by `limiter.Burst()`, not a hardcoded
+constant.
 
 ### Send paths
 
@@ -140,17 +203,30 @@ expensive). DNS has two send paths selected by `b.FakeIF`:
   the returned count and ends up sending one packet per iteration. A WriteBatch error
   falls back to plain `conn.Write` for the remainder. A separate receive goroutine runs
   `drainUDPReplies`.
-- **Fake source** (`-finet`): one complete Ethernet+IPv4+UDP frame per query is built
-  once via gopacket (`buildFakeFrames` in `fakesend.go`); each worker owns a pcap
-  handle and, per packet, only patches the source IP, source port and IPv4 checksum
-  into a scratch buffer (`patchFakeFrame`) — no re-serialize, and the UDP checksum is
-  left 0 (legal for IPv4), so the payload isn't re-checksummed. ~9× cheaper per packet
-  (`BenchmarkFakeSerializeOld` vs `BenchmarkFakePatchNew`). The source IP rotates via
-  `startingFakeIP`/`nextIPv4` (byte 2 offset by workerID to avoid worker collisions).
-  No replies are read; the run is send-driven. A `fakeWG` watcher calls `SignalDone` if
-  all fake workers exit early (bad interface/MAC) so `main` never hangs. MAC/IP parsing
-  and frame building happen once before the worker loop; a setup error skips launching
-  any fake worker.
+- **Fake source** (`-finet`): one complete Ethernet+IPv4/IPv6+UDP frame per query is
+  built once via gopacket (`buildFakeFrames` in `fakesend.go`, `buildFakeFrames6` in
+  `fakev6.go`); per packet, workers patch only the source IP, source port, and checksum
+  directly into the TX buffer (`patchFakeFrame` leaves UDP checksum 0 on IPv4;
+  `patchFakeFrame6Fast` updates the mandatory IPv6 UDP checksum in O(1) time from
+  precomputed `fakeFrame6BaseSums`, zero hot-loop allocations). Source IP modes:
+  standalone `-fip <v4>` rotates via `startingFakeIP`/`nextIPv4` (`fakesweep.go`);
+  standalone `-fip <v6>` uses zero-alloc `fillNextFakeIPv6` (`::-compressible`);
+  `-rfipv4` / `-rfipv6` (`fakesweep.go`) sweep sequentially per worker like
+  `radius-bomb`'s `nextIPv4`/`nextIPv6` (default `<w+1>.0.0.0` and
+  `2001:454e:c010:<w+1>::0`, optional `-fip` custom prefix, 15M reset cycle). No
+  replies are read; the run is send-driven. A `fakeWG` watcher calls `SignalDone` if
+  all fake workers exit early (bad interface/MAC) so `main` never hangs.
+  Transmission uses the `fakeTx` abstraction (`faketx.go`, `faketx_linux.go`,
+  `faketx_other.go`): on Linux, each worker opens a pure-Go TX-only `AF_PACKET`
+  socket with `protocol=0` (never registered in `ptype_all`, eliminating the O(C²)
+  `dev_queue_xmit_nit` tap-cloning spinlock contention of per-worker `pcap.OpenLive`
+  handles) backed by a `TPACKET_V2` `PACKET_TX_RING` mmap buffer (zero CGo, zero
+  `copy_from_user`, one `sendto(NULL, 0, MSG_DONTWAIT)` per batch; `PACKET_QDISC_BYPASS`
+  is intentionally off so sender-side `tcpdump` and bond/VLAN NICs work). If
+  `PACKET_TX_RING` fails, Linux falls back to `protocol=0` `AF_PACKET` + `sendmmsg`
+  (`SO_SNDBUF=32MB`), and finally to `pcapFakeTx`. On macOS/BSD/Windows, `pcapFakeTx`
+  opens non-promiscuously (`snaplen=64`) with a 1-instruction drop-all BPF filter and
+  uses `sendFakeFrame` (`fakesend.go`) to retry ENOBUFS self-pacing to the NIC.
 
 DoT/DoH reuse a single routedns client per worker and fan out `inflight` inner
 goroutines over it — DoT pipelines on one TLS connection, DoH multiplexes via HTTP/2.
