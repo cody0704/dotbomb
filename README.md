@@ -38,14 +38,7 @@ one `sendmmsg` syscall per group of packets, and replies are read with `recvmmsg
 (batched receives). macOS, Windows and BSD transparently fall back to per-packet
 send/receive (correct, just without the syscall batching). The receive path reads each
 reply's ANCOUNT field directly instead of fully parsing each packet, avoiding
-per-packet allocations under load. The fake-source path pre-builds each frame once and
-only patches the source IP/port + IPv4 checksum per packet (UDP checksum left 0), so
-spoofed sends are ~9× cheaper to construct. On macOS/BSD the fake sender retries on
-ENOBUFS ("No buffer space available") — the interface output queue behind pcap is
-small, so a fast injector fills it; retrying instead of dropping self-paces the send
-to the NIC and avoids per-packet log spam. Throughput is still ultimately bounded by
-`-tps`, your NIC, and the target — raise `-c`, `-tps`, and (for DoT/DoH) `-inflight` to
-push harder.
+per-packet allocations under load. The fake-source path pre-builds each frame once and only patches the source IP/port + checksum per packet (IPv4 UDP checksum left 0; IPv6 UDP checksum updated incrementally in O(1) time from a precomputed base sum), with zero hot-loop allocations. On Linux, `-finet` injects frames through a pure-Go TX-only `AF_PACKET` (`protocol=0`) `TPACKET_V2` `PACKET_TX_RING` mmap buffer — eliminating CGo overhead, per-packet syscalls, and the `O(C²)` promiscuous `ptype_all` tap contention of per-worker `pcap.OpenLive` handles while keeping normal qdisc routing (so local `tcpdump` and bond/VLAN interfaces continue to work). On macOS/BSD/Windows it falls back to non-promiscuous `pcap` with a drop-all RX BPF filter and ENOBUFS self-pacing retry. Throughput is still ultimately bounded by `-tps`, your NIC, and the target — raise `-c`, `-tps`, and (for DoT/DoH) `-inflight` to push harder.
 
 ## Flags
 
@@ -73,12 +66,13 @@ push harder.
            MACs are automatic (no flags): the source MAC is the -finet interface's
            own MAC, and the destination MAC is auto-resolved from -r (ARP for IPv4,
            NDP for IPv6; the default gateway's MAC when -r is off-link).
--rfipv4    random spoofed source per packet over 1.0.0.0-10.254.254.254 (no 0/255
-           octet), instead of rotating from -fip. Fake UDP (-m dns) only; -fip not
-           needed; -r must be IPv4.
--rfipv6    random spoofed source per packet, keeping the -fip IPv6 prefix and
-           randomising the host bits (not ::-compressible). Fake UDP (-m dns) only;
-           needs -fip + an IPv6 -r.
+-rfipv4    sequential spoofed IPv4 sweep per worker (<w>.0.0.1.. via nextIPv4,
+           skipping .0/.255 octets, 15M reset cycle — modeled on radius-bomb).
+           Fake UDP (-m dns) only; -fip optional (custom starting base); -r must be IPv4.
+-rfipv6    sequential spoofed IPv6 sweep per worker (2001:454e:c010:<w>::1.. via
+           nextIPv6, incrementing lower 64 bits in place, 15M reset cycle — modeled
+           on radius-bomb). Fake UDP (-m dns) only; -fip optional (custom prefix);
+           -r must be IPv6.
 ```
 
 `-m all` ignores `-p` and uses standard ports (53, 53, 853, 443). `-c` is per-protocol — total queries = `4 × c × n`.
@@ -300,26 +294,34 @@ $ sudo dotbomb -m dns -c 4 -n 1000 -tps 5000 -r 192.0.2.1 -f domains.txt \
 
 No replies are read in fake mode — the run completes when send count reaches `c × n`.
 
-#### Random source (`-rfipv4` / `-rfipv6`)
+#### Sequential source sweep (`-rfipv4` / `-rfipv6`)
 
-By default the source IP rotates sequentially from `-fip`. For a fake UDP run
-(`-m dns`) you can instead draw a **random** source per packet:
+Modeled on `radius-bomb`'s `nextIPv4` / `nextIPv6`, these flags sweep spoofed
+source addresses sequentially per worker (15,000,000-packet reset cycle, zero
+per-packet allocations) for fake UDP (`-m dns -finet`) runs:
 
-- `-rfipv4` — uniform over `1.0.0.0 – 10.254.254.254`, with every octet kept in
-  `1..254` (never `0` or `255`). `-fip` isn't needed; `-r` must be IPv4.
-- `-rfipv6` — keeps the `-fip` IPv6 prefix and randomises the whole host portion
-  (fully random, so *not* `::`-compressible — use a plain `-fip` prefix without a
-  flag for the compressible generator). Needs `-fip` and an IPv6 `-r`.
+- `-rfipv4` — worker `w` starts at `<w+1>.0.0.0` (e.g. `1.0.0.1`, `2.0.0.1`, …)
+  and advances via `nextIPv4` (skipping `.0` host and `.255` octets). `-fip` is
+  optional (if supplied, overrides the starting IPv4 base); `-r` must be IPv4.
+- `-rfipv6` — worker `w` starts at `2001:454e:c010:<w+1>::0` and increments the
+  lower 64-bit host portion in place via `nextIPv6`. `-fip` is optional (if
+  supplied, preserves the custom IPv6 prefix with per-worker `/64` subnet
+  offsets); `-r` must be IPv6. (Omit `-rfipv6` and pass `-fip <ipv6>` alone when
+  you want the `::-compressible` generator instead.)
 
 The two are mutually exclusive and only affect the fake UDP path (`-m dns -finet`).
 
 ```bash
-# random IPv4 source across 1.0.0.0–10.254.254.254
-$ sudo dotbomb -m dns -c 4 -n 1000000 -tps 5000 -r 192.0.2.1 -f domains.txt \
+# sequential IPv4 source sweep per worker (1.0.0.1.., 2.0.0.1.., ...)
+$ sudo dotbomb -m dns -c 8 -n 1000000 -tps 600000 -r 192.0.2.1 -f domains.txt \
     -finet eth0 -rfipv4
 
-# random IPv6 source under the 2001:db8::/32 prefix
-$ sudo dotbomb -m dns -c 4 -n 1000000 -tps 5000 -r 2001:db8::53 -f domains.txt \
+# sequential IPv6 source sweep per worker (2001:454e:c010:1::1.., :2::1.., ...)
+$ sudo dotbomb -m dns -c 8 -n 1000000 -tps 600000 -r 2001:db8::53 -f domains.txt \
+    -finet eth0 -rfipv6
+
+# sequential IPv6 sweep under a custom prefix
+$ sudo dotbomb -m dns -c 8 -n 1000000 -tps 600000 -r 2001:db8::53 -f domains.txt \
     -finet eth0 -fip 2001:db8:: -rfipv6
 ```
 

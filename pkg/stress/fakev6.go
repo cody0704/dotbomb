@@ -73,7 +73,13 @@ var fakeV6TailGroups = [...]int{1, 2, 3}
 // Best variety comes from a /64-ish prefix such as -fip 2001:db8:: — a prefix
 // that already fills the low groups leaves little room for a zero run.
 func nextFakeIPv6(base net.IP, workerID, curr int) net.IP {
-	ip := make(net.IP, 16)
+	return fillNextFakeIPv6(make(net.IP, 16), base, workerID, curr)
+}
+
+// fillNextFakeIPv6 writes a ::-compressible IPv6 source into dst (len >= 16)
+// without heap allocation.
+func fillNextFakeIPv6(dst, base net.IP, workerID, curr int) net.IP {
+	ip := dst[:16]
 	copy(ip, base.To16())
 
 	// Last non-zero 16-bit group of the prefix (-1 if base is all zero, e.g. "::").
@@ -139,6 +145,71 @@ func buildFakeFrames6(prePacked [][]byte, srcMAC, dstMAC net.HardwareAddr, dstIP
 		}
 	}
 	return frames, maxLen, nil
+}
+
+// fakeFrame6BaseSums precomputes the constant portion of the IPv6 UDP checksum
+// for each prebuilt template (dstIP + segment length + next header + UDP header
+// and DNS payload, where srcIP, srcPort, and checksum are all zero in template).
+// Per-packet patching then only adds the 8 words of srcIP and 1 word of srcPort.
+func fakeFrame6BaseSums(frames [][]byte, dstIP net.IP) []uint32 {
+	d := dstIP.To16()
+	var dstSum uint32
+	for i := 0; i < 16; i += 2 {
+		dstSum += uint32(d[i])<<8 | uint32(d[i+1])
+	}
+
+	sums := make([]uint32, len(frames))
+	for i, frame := range frames {
+		segLen := int(binary.BigEndian.Uint16(frame[ip6PayloadLenOff:]))
+		seg := frame[l6Start : l6Start+segLen]
+		sum := dstSum + uint32(segLen) + uint32(layers.IPProtocolUDP)
+		for j := 0; j+1 < len(seg); j += 2 {
+			sum += uint32(seg[j])<<8 | uint32(seg[j+1])
+		}
+		if len(seg)%2 == 1 {
+			sum += uint32(seg[len(seg)-1]) << 8
+		}
+		for sum>>16 != 0 {
+			sum = (sum & 0xffff) + (sum >> 16)
+		}
+		sums[i] = sum
+	}
+	return sums
+}
+
+// patchFakeFrame6Fast copies template into dst, patches srcIP and srcPort, and
+// computes the IPv6 UDP checksum in O(1) time from baseSum (produced by
+// fakeFrame6BaseSums), yielding bytes identical to patchFakeFrame6.
+func patchFakeFrame6Fast(dst, template []byte, baseSum uint32, srcIP net.IP, srcPort uint16) []byte {
+	dst = dst[:len(template)]
+	copy(dst, template)
+
+	s := srcIP
+	if len(s) != 16 {
+		s = s.To16()
+	}
+	copy(dst[ip6SrcOff:ip6SrcOff+16], s)
+	binary.BigEndian.PutUint16(dst[udp6SrcPortOff:], srcPort)
+
+	sum := baseSum
+	sum += uint32(s[0])<<8 | uint32(s[1])
+	sum += uint32(s[2])<<8 | uint32(s[3])
+	sum += uint32(s[4])<<8 | uint32(s[5])
+	sum += uint32(s[6])<<8 | uint32(s[7])
+	sum += uint32(s[8])<<8 | uint32(s[9])
+	sum += uint32(s[10])<<8 | uint32(s[11])
+	sum += uint32(s[12])<<8 | uint32(s[13])
+	sum += uint32(s[14])<<8 | uint32(s[15])
+	sum += uint32(srcPort)
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	csum := ^uint16(sum)
+	if csum == 0 {
+		csum = 0xFFFF
+	}
+	binary.BigEndian.PutUint16(dst[udp6ChecksumOff:], csum)
+	return dst
 }
 
 // patchFakeFrame6 copies template into dst and fills in the per-packet source IP,

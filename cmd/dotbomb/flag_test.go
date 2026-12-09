@@ -3,6 +3,8 @@ package main
 import (
 	"testing"
 	"time"
+
+	"github.com/acom-networks/dnsbomb/pkg/stress"
 )
 
 func TestQueriesPerWorker(t *testing.T) {
@@ -27,5 +29,24 @@ func TestQueriesPerWorker(t *testing.T) {
 					tc.tps, tc.d, tc.protocols, tc.concurrency, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRateBurst(t *testing.T) {
+	tests := []struct {
+		tps  int
+		want int
+	}{
+		{0, 1},
+		{3, 1},
+		{100, 1},
+		{3000, 30},
+		{10000, 100},
+		{600000, stress.MaxBatch},
+	}
+	for _, tc := range tests {
+		if got := rateBurst(tc.tps); got != tc.want {
+			t.Errorf("rateBurst(%d) = %d, want %d", tc.tps, got, tc.want)
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package stress
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net"
 	"testing"
@@ -233,5 +234,83 @@ func TestFakeTCP6FrameRoundTrip(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// TestPatchFakeFrame6FastMatchesFull verifies that incremental IPv6 UDP checksum
+// patching produces bit-for-bit identical frames to full checksum recomputation
+// across both even- and odd-length DNS payloads and sequential nextIPv6 sweeps.
+func TestPatchFakeFrame6FastMatchesFull(t *testing.T) {
+	domains := []string{"a.example.", "ab.example.", "sub.domain.example.com."}
+	payloads := make([][]byte, len(domains))
+	for i, d := range domains {
+		q := new(dns.Msg)
+		q.SetQuestion(d, dns.TypeAAAA)
+		payloads[i], _ = q.Pack()
+	}
+
+	srcMAC, _ := net.ParseMAC("aa:bb:cc:dd:ee:ff")
+	dstMAC, _ := net.ParseMAC("00:11:22:33:44:55")
+	dstIP := net.ParseIP("2001:db8::53").To16()
+
+	frames, maxLen, err := buildFakeFrames6(payloads, srcMAC, dstMAC, dstIP, 53)
+	if err != nil {
+		t.Fatalf("buildFakeFrames6: %v", err)
+	}
+	baseSums := fakeFrame6BaseSums(frames, dstIP)
+
+	bufFast := make([]byte, maxLen)
+	bufFull := make([]byte, maxLen)
+	sip := sweepStartIPv6("", 0)
+
+	for i := range 200 {
+		nextIPv6(sip)
+		idx := i % len(frames)
+		srcPort := uint16(3000 + i)
+
+		got := patchFakeFrame6Fast(bufFast, frames[idx], baseSums[idx], sip, srcPort)
+		want := patchFakeFrame6(bufFull, frames[idx], sip, dstIP, srcPort)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("iter %d (len=%d): fast frame != full frame", i, len(payloads[idx]))
+		}
+	}
+}
+
+func BenchmarkFakePatchV6Full(b *testing.B) {
+	q := new(dns.Msg)
+	q.SetQuestion("www.example.com.", dns.TypeAAAA)
+	payload, _ := q.Pack()
+	srcMAC, _ := net.ParseMAC("aa:bb:cc:dd:ee:ff")
+	dstMAC, _ := net.ParseMAC("00:11:22:33:44:55")
+	dstIP := net.ParseIP("2001:db8::53").To16()
+	frames, maxLen, _ := buildFakeFrames6([][]byte{payload}, srcMAC, dstMAC, dstIP, 53)
+	scratch := make([]byte, maxLen)
+	sip := sweepStartIPv6("", 0)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		nextIPv6(sip)
+		_ = patchFakeFrame6(scratch, frames[0], sip, dstIP, uint16(3000+i%50000))
+	}
+}
+
+func BenchmarkFakePatchV6Fast(b *testing.B) {
+	q := new(dns.Msg)
+	q.SetQuestion("www.example.com.", dns.TypeAAAA)
+	payload, _ := q.Pack()
+	srcMAC, _ := net.ParseMAC("aa:bb:cc:dd:ee:ff")
+	dstMAC, _ := net.ParseMAC("00:11:22:33:44:55")
+	dstIP := net.ParseIP("2001:db8::53").To16()
+	frames, maxLen, _ := buildFakeFrames6([][]byte{payload}, srcMAC, dstMAC, dstIP, 53)
+	baseSums := fakeFrame6BaseSums(frames, dstIP)
+	scratch := make([]byte, maxLen)
+	sip := sweepStartIPv6("", 0)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		nextIPv6(sip)
+		_ = patchFakeFrame6Fast(scratch, frames[0], baseSums[0], sip, uint16(3000+i%50000))
 	}
 }

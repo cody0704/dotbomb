@@ -52,9 +52,9 @@ needs libpcap headers present.
   (mode whitelist, fake mode requiring `-r`, `-ignore` only with
   `-m dns` or `-m tcp`, `-m tcpfake` requiring `-finet` + `-fip` + `-r`, and — for
   tcpfake — `-fip`/`-r` being the same address family since an IPv6 `-fip` selects the
-  IPv6 fake path; plus `-rfipv4`/`-rfipv6` (random spoofed source, fake UDP / `-m dns`
-  only) being mutually exclusive and matching `-r`'s family, with `-rfipv4` not needing
-  `-fip` and `-rfipv6` needing it as the IPv6 prefix). Duration mode (`-timeout 5m`, distinct from the per-query `-wait`) is sugar:
+  IPv6 fake path; plus `-rfipv4`/`-rfipv6` (sequential spoofed-source sweep modeled on
+  `radius-bomb`'s `nextIPv4`/`nextIPv6`, fake UDP / `-m dns` only) being mutually
+  exclusive and matching `-r`'s family, with `-fip` optional for both as a custom prefix). Duration mode (`-timeout 5m`, distinct from the per-query `-wait`) is sugar:
   `queriesPerWorker` derives `-n` from `tps × duration ÷ (protocols × c)`, so the
   normal count-based run lasts ~`-timeout`; it requires `-tps` (the count can't be
   derived otherwise) and overrides `-n`.
@@ -180,16 +180,15 @@ a data race when many receivers reset one shared timer. Send-driven modes
 ### Rate limiting
 
 A single `golang.org/x/time/rate.Limiter` is shared across all workers. `main` sets
-its **burst** to `min(stress.MaxBatch, max(1, tps))` — it tracks `tps` (capped at
-`MaxBatch`, floored at 1) rather than being a flat 100. This matters: the burst is the
-size of the initial token bucket, so a burst larger than the whole run lets every
-query drain instantly and the rate limit never engages (a flat-100 burst made
-`-timeout 10s -tps 3` finish in 0.2s instead of 10s). Every transport uses
-`limiter.Burst()` as its send batch size and calls `WaitN(batch)` **before** sending,
-so the request never exceeds the burst (which would make `WaitN` error and silently
-bypass the limit) and send-driven completion reflects the paced timeline. `MaxBatch`
-is now just the cap on burst/batch size; keep any per-transport wait sized by
-`limiter.Burst()`, not a hardcoded constant.
+its **burst** via `rateBurst(tps) = clamp(tps/100, 1, stress.MaxBatch)` (~10ms of
+traffic, capped at `MaxBatch = 256`, floored at 1). This keeps low-TPS runs smooth
+(a flat large burst would let `-timeout 10s -tps 3` drain immediately) while letting
+high-TPS runs (600k+) batch up to 256 frames per syscall and limiter lock. Every
+transport uses `limiter.Burst()` as its send batch size and calls `WaitN(batch)`
+**before** sending, so the request never exceeds the burst (which would make `WaitN`
+error and silently bypass the limit) and send-driven completion reflects the paced
+timeline. Keep any per-transport wait sized by `limiter.Burst()`, not a hardcoded
+constant.
 
 ### Send paths
 
@@ -204,30 +203,30 @@ expensive). DNS has two send paths selected by `b.FakeIF`:
   the returned count and ends up sending one packet per iteration. A WriteBatch error
   falls back to plain `conn.Write` for the remainder. A separate receive goroutine runs
   `drainUDPReplies`.
-- **Fake source** (`-finet`): one complete Ethernet+IPv4+UDP frame per query is built
-  once via gopacket (`buildFakeFrames` in `fakesend.go`); each worker owns a pcap
-  handle and, per packet, only patches the source IP, source port and IPv4 checksum
-  into a scratch buffer (`patchFakeFrame`) — no re-serialize, and the UDP checksum is
-  left 0 (legal for IPv4), so the payload isn't re-checksummed. ~9× cheaper per packet
-  (`BenchmarkFakeSerializeOld` vs `BenchmarkFakePatchNew`). By default the source IP
-  rotates via `startingFakeIP`/`nextIPv4` (byte 2 offset by workerID to avoid worker
-  collisions); with `-rfipv4`/`-rfipv6` (`fakerandom.go`) each packet instead draws a
-  random source from a per-worker PRNG — v4 uniform over `1.0.0.0–10.254.254.254` (no
-  0/255 octet), v6 keeping the `-fip` prefix with random host bits (not `::`-compressible,
-  the deliberate opposite of `nextFakeIPv6`). No replies are read; the run is send-driven. A `fakeWG` watcher calls `SignalDone` if
-  all fake workers exit early (bad interface/MAC) so `main` never hangs. MAC/IP parsing
-  and frame building happen once before the worker loop; a setup error skips launching
-  any fake worker. Each write goes through `sendFakeFrame` (`fakesend.go`), which
-  retries on ENOBUFS ("No buffer space available") instead of dropping the packet:
-  macOS/BSD expose a small interface output queue behind the BPF write path, so a fast
-  injector fills it and `pcap_sendpacket` returns ENOBUFS. It yields/backs off until the
-  queue drains (self-pacing to the NIC), giving up only after `fakeSendBudget`. Linux's
-  larger NIC queues rarely trip this. gopacket surfaces the error as a plain pcap string,
-  not a typed `syscall.Errno`, so the match is a substring check. Both fake paths inject
-  one frame per `pcap.WritePacketData` (via `sendFakeFrame`). An L2 batched-TX fast path
-  (Linux `AF_PACKET` + one `sendmmsg` per batch, the analogue of the real-socket UDP
-  `WriteBatch`) was built and benchmarked, but measured **slower** than per-frame pcap,
-  so it was removed — don't re-add it without numbers showing a win on the target host.
+- **Fake source** (`-finet`): one complete Ethernet+IPv4/IPv6+UDP frame per query is
+  built once via gopacket (`buildFakeFrames` in `fakesend.go`, `buildFakeFrames6` in
+  `fakev6.go`); per packet, workers patch only the source IP, source port, and checksum
+  directly into the TX buffer (`patchFakeFrame` leaves UDP checksum 0 on IPv4;
+  `patchFakeFrame6Fast` updates the mandatory IPv6 UDP checksum in O(1) time from
+  precomputed `fakeFrame6BaseSums`, zero hot-loop allocations). Source IP modes:
+  standalone `-fip <v4>` rotates via `startingFakeIP`/`nextIPv4` (`fakesweep.go`);
+  standalone `-fip <v6>` uses zero-alloc `fillNextFakeIPv6` (`::-compressible`);
+  `-rfipv4` / `-rfipv6` (`fakesweep.go`) sweep sequentially per worker like
+  `radius-bomb`'s `nextIPv4`/`nextIPv6` (default `<w+1>.0.0.0` and
+  `2001:454e:c010:<w+1>::0`, optional `-fip` custom prefix, 15M reset cycle). No
+  replies are read; the run is send-driven. A `fakeWG` watcher calls `SignalDone` if
+  all fake workers exit early (bad interface/MAC) so `main` never hangs.
+  Transmission uses the `fakeTx` abstraction (`faketx.go`, `faketx_linux.go`,
+  `faketx_other.go`): on Linux, each worker opens a pure-Go TX-only `AF_PACKET`
+  socket with `protocol=0` (never registered in `ptype_all`, eliminating the O(C²)
+  `dev_queue_xmit_nit` tap-cloning spinlock contention of per-worker `pcap.OpenLive`
+  handles) backed by a `TPACKET_V2` `PACKET_TX_RING` mmap buffer (zero CGo, zero
+  `copy_from_user`, one `sendto(NULL, 0, MSG_DONTWAIT)` per batch; `PACKET_QDISC_BYPASS`
+  is intentionally off so sender-side `tcpdump` and bond/VLAN NICs work). If
+  `PACKET_TX_RING` fails, Linux falls back to `protocol=0` `AF_PACKET` + `sendmmsg`
+  (`SO_SNDBUF=32MB`), and finally to `pcapFakeTx`. On macOS/BSD/Windows, `pcapFakeTx`
+  opens non-promiscuously (`snaplen=64`) with a 1-instruction drop-all BPF filter and
+  uses `sendFakeFrame` (`fakesend.go`) to retry ENOBUFS self-pacing to the NIC.
 
 DoT/DoH reuse a single routedns client per worker and fan out `inflight` inner
 goroutines over it — DoT pipelines on one TLS connection, DoH multiplexes via HTTP/2.

@@ -10,7 +10,6 @@ import (
 
 	"github.com/gopacket/gopacket"
 	"github.com/gopacket/gopacket/layers"
-	"github.com/gopacket/gopacket/pcap"
 	"github.com/miekg/dns"
 	"golang.org/x/time/rate"
 )
@@ -124,45 +123,75 @@ func (b *Bomb) TCPFake(ctx context.Context, limiter *rate.Limiter, requestIP str
 		return
 	}
 
+	ethProto := uint16(layers.EthernetTypeIPv4)
+	if fakeV6 {
+		ethProto = uint16(layers.EthernetTypeIPv6)
+	}
+
 	var fakeWG sync.WaitGroup
+	nWorkers := fakeWorkerCount(b.Concurrency)
+	totalQueries := int64(b.Concurrency) * int64(b.TotalRequest)
+	if nWorkers < b.Concurrency {
+		log.Printf("tcpfake: capping TX rings from -c %d to %d (GOMAXPROCS); total queries unchanged (%d)", b.Concurrency, nWorkers, totalQueries)
+	}
 	t1 := time.Now()
-	for workerID := range b.Concurrency {
+	for workerID := range nWorkers {
+		quota := workerQuota(totalQueries, nWorkers, workerID)
 		fakeWG.Add(1)
-		go func(workerID int) {
+		go func(workerID int, quota int64) {
 			defer fakeWG.Done()
-			handle, err := pcap.OpenLive(b.FakeIF, 65535, true, pcap.BlockForever)
+			batchSize := limiter.Burst()
+			// Each query emits 3 TCP frames (SYN, ACK, PSH+ACK).
+			tx, err := openFakeTx(b.FakeIF, ethProto, maxLen, batchSize*3)
 			if err != nil {
-				log.Printf("worker %d: pcap open %s: %v", workerID, b.FakeIF, err)
+				log.Printf("worker %d: open fake tx %s: %v", workerID, b.FakeIF, err)
 				return
 			}
-			defer handle.Close()
+			defer tx.Close()
 
-			srcIP := startingFakeIP(b.FakeIP, workerID) // IPv4 rotation state (unused on the v6 path)
-			scratch := make([]byte, maxLen)
+			var startIP, srcIP net.IP
+			if fakeV6 {
+				srcIP = make(net.IP, 16)
+			} else {
+				startIP = startingFakeIP(b.FakeIP, workerID)
+				srcIP = append(net.IP(nil), startIP...)
+			}
 
-			batchSize := limiter.Burst()
-			for i := 0; i < b.TotalRequest; i += batchSize {
-				count := batchSize
-				if i+count > b.TotalRequest {
-					count = b.TotalRequest - i
+			emit := func(label string, tmpl []byte, sip net.IP, srcPort uint16, seq, ack uint32, flags byte) {
+				slot, err := tx.NextSlot()
+				if err != nil {
+					log.Printf("tcpfake send %s: %v", label, err)
+					return
 				}
-				limiter.WaitN(ctx, count) // pace before sending
+				frame := patchTCPFlow(fakeV6, slot, tmpl, sip, dstIP, srcPort, seq, ack, flags)
+				if err := tx.Commit(len(frame)); err != nil {
+					log.Printf("tcpfake send %s: %v", label, err)
+				}
+			}
+
+			for i := int64(0); i < quota; i += int64(batchSize) {
+				count := batchSize
+				if i+int64(count) > quota {
+					count = int(quota - i)
+				}
+				if err := limiter.WaitN(ctx, count); err != nil {
+					return // context canceled (e.g. Ctrl+C): close TX ring in parallel
+				}
 
 				for j := 0; j < count; j++ {
-					curr := i + j
+					curr := i + int64(j)
 
 					if fakeV6 {
-						// Generate a ::-compressible spoofed source; skip the target's
-						// own address in the unlikely event of a collision.
-						srcIP = nextFakeIPv6(fakeBase6, workerID, curr)
+						// Generate a ::-compressible source in place; skip target address.
+						srcIP = fillNextFakeIPv6(srcIP, fakeBase6, workerID, int(curr))
 						if srcIP.Equal(dstIP) {
 							srcIP[15]++
 						}
 					} else {
-						// Rotate the spoofed source IP; reset every /16 wrap and skip
+						// Rotate the source IP; reset every /16 wrap and skip
 						// the target's own address (same policy as the fake UDP path).
 						if curr%65535 == 0 {
-							srcIP = startingFakeIP(b.FakeIP, workerID)
+							copy(srcIP, startIP)
 						}
 						nextIPv4(srcIP)
 						if srcIP.Equal(dstIP) {
@@ -179,18 +208,12 @@ func (b *Bomb) TCPFake(ctx context.Context, limiter *rate.Limiter, requestIP str
 
 					// Client half of the handshake: SYN (consumes 1 seq), the
 					// completing ACK, then the data segment — all seq/ack consistent.
-					synFrame := patchTCPFlow(fakeV6, scratch, control, srcIP, dstIP, srcPort, isn, 0, tcpFlagSYN)
-					if err := sendFakeFrame(handle, synFrame); err != nil {
-						log.Println("tcpfake send SYN:", err)
-					}
-					ackFrame := patchTCPFlow(fakeV6, scratch, control, srcIP, dstIP, srcPort, isn+1, ack, tcpFlagACK)
-					if err := sendFakeFrame(handle, ackFrame); err != nil {
-						log.Println("tcpfake send ACK:", err)
-					}
-					dataFrame := patchTCPFlow(fakeV6, scratch, dataFrames[curr%domainCount], srcIP, dstIP, srcPort, isn+1, ack, tcpFlagPSH|tcpFlagACK)
-					if err := sendFakeFrame(handle, dataFrame); err != nil {
-						log.Println("tcpfake send data:", err)
-					}
+					emit("SYN", control, srcIP, srcPort, isn, 0, tcpFlagSYN)
+					emit("ACK", control, srcIP, srcPort, isn+1, ack, tcpFlagACK)
+					emit("data", dataFrames[int(curr%int64(domainCount))], srcIP, srcPort, isn+1, ack, tcpFlagPSH|tcpFlagACK)
+				}
+				if err := tx.Flush(); err != nil {
+					log.Println("tcpfake flush:", err)
 				}
 
 				Result.SendLastTime.Store(time.Since(t1).Nanoseconds())
@@ -200,7 +223,7 @@ func (b *Bomb) TCPFake(ctx context.Context, limiter *rate.Limiter, requestIP str
 					SignalDone()
 				}
 			}
-		}(workerID)
+		}(workerID, quota)
 	}
 
 	// Fire DoneChan once all workers exit, so a failed pcap open can't leave main

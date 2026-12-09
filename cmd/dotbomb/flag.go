@@ -52,9 +52,9 @@ func parseFlags() {
 
 	// Make
 	flag.StringVar(&fakeIF, "finet", "", "fake interface")
-	flag.StringVar(&fakeIP, "fip", "", "fake source ip/prefix; IPv4 rotates, an IPv6 literal (e.g. 2001:db8::) selects the IPv6 path and generates ::-compressible sources (-r must match family)")
-	flag.BoolVar(&rfipv4, "rfipv4", false, "random spoofed source over 1.0.0.0-10.254.254.254 per packet (fake UDP, -m dns); -fip not needed")
-	flag.BoolVar(&rfipv6, "rfipv6", false, "random spoofed source under the -fip IPv6 prefix per packet (fake UDP, -m dns)")
+	flag.StringVar(&fakeIP, "fip", "", "fake source ip/prefix; IPv4 rotates, an IPv6 literal (e.g. 2001:db8::) selects the IPv6 path and generates ::-compressible sources (-r must match family); optional custom prefix for -rfipv4/-rfipv6")
+	flag.BoolVar(&rfipv4, "rfipv4", false, "sequential spoofed IPv4 sweep per worker (<w>.0.0.1.. via nextIPv4, 15M cycle, fake UDP -m dns); -fip optional")
+	flag.BoolVar(&rfipv6, "rfipv6", false, "sequential spoofed IPv6 sweep per worker (2001:454e:c010:<w>::1.. via nextIPv6, 15M cycle, fake UDP -m dns); -fip optional")
 
 	flag.Parse()
 
@@ -65,10 +65,10 @@ func parseFlags() {
 
 	// check fake
 	if fakeIF != "" {
-		// -rfipv4 draws a random source from a fixed range, so it doesn't need -fip;
-		// every other fake mode (including -rfipv6, which uses -fip as its prefix) does.
-		if fakeIP == "" && !rfipv4 {
-			fmt.Println("Fake need -finet -fip (or -rfipv4 for a random IPv4 source)")
+		// -rfipv4 and -rfipv6 both have built-in per-worker starting prefixes
+		// (modeled on radius-bomb), so neither requires -fip; other fake modes do.
+		if fakeIP == "" && !rfipv4 && !rfipv6 {
+			fmt.Println("Fake need -finet with -fip, -rfipv4, or -rfipv6")
 			os.Exit(0)
 		}
 		// -r is the destination written into the spoofed frames; it's also what the
@@ -123,16 +123,18 @@ func parseFlags() {
 		}
 	}
 
-	// -rfipv4/-rfipv6 draw a random spoofed source per packet on the fake UDP path.
-	// They are mutually exclusive, require -finet + -r, and only apply to -m dns;
-	// -rfipv4 needs an IPv4 target, -rfipv6 needs an IPv6 target plus -fip as the prefix.
+	// -rfipv4/-rfipv6 sweep spoofed sources per worker using radius-bomb's
+	// nextIPv4/nextIPv6 on the fake UDP path. They are mutually exclusive,
+	// require -finet + -r, only apply to -m dns, and match -r's address family.
+	// -fip is optional for both (if provided, it supplies a custom starting prefix
+	// and must match the chosen address family).
 	if rfipv4 || rfipv6 {
 		switch {
 		case rfipv4 && rfipv6:
 			fmt.Println("-rfipv4 and -rfipv6 are mutually exclusive (pick one address family)")
 			os.Exit(0)
 		case fakeIF == "":
-			fmt.Println("-rfipv4/-rfipv6 need -finet (a random spoofed source is only for the fake path)")
+			fmt.Println("-rfipv4/-rfipv6 need -finet (a spoofed source sweep is only for the fake path)")
 			os.Exit(0)
 		case mode != "dns":
 			fmt.Println("-rfipv4/-rfipv6 are only supported with -m dns")
@@ -143,19 +145,36 @@ func parseFlags() {
 			fmt.Println("-rfipv4/-rfipv6 need -r (the target IP written into the spoofed frames)")
 			os.Exit(0)
 		}
-		if rfipv4 && rip.To4() == nil {
-			fmt.Println("-rfipv4 needs an IPv4 -r target")
-			os.Exit(0)
+		if rfipv4 {
+			if rip.To4() == nil {
+				fmt.Println("-rfipv4 needs an IPv4 -r target")
+				os.Exit(0)
+			}
+			if fakeIP != "" {
+				if ip := net.ParseIP(fakeIP); ip == nil || ip.To4() == nil {
+					fmt.Println("-rfipv4 with -fip needs an IPv4 source address (e.g. 10.0.0.0)")
+					os.Exit(0)
+				}
+			}
 		}
 		if rfipv6 {
 			if rip.To4() != nil {
 				fmt.Println("-rfipv6 needs an IPv6 -r target")
 				os.Exit(0)
 			}
-			if ip := net.ParseIP(fakeIP); ip == nil || ip.To4() != nil {
-				fmt.Println("-rfipv6 needs -fip as the IPv6 source prefix (e.g. 2001:db8::)")
-				os.Exit(0)
+			if fakeIP != "" {
+				if ip := net.ParseIP(fakeIP); ip == nil || ip.To4() != nil {
+					fmt.Println("-rfipv6 with -fip needs an IPv6 source prefix (e.g. 2001:db8::)")
+					os.Exit(0)
+				}
 			}
+		}
+	} else if fakeIF != "" && fakeIP != "" {
+		// Standalone -fip in fake mode: source and target must share address family.
+		if fip, rip := net.ParseIP(fakeIP), net.ParseIP(requestIP); fip != nil && rip != nil &&
+			(fip.To4() == nil) != (rip.To4() == nil) {
+			fmt.Println("-fip and -r must be the same address family (both IPv4 or both IPv6)")
+			os.Exit(0)
 		}
 	}
 

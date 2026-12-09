@@ -93,12 +93,13 @@ func main() {
 
 	t1 := time.Now() // get current time
 
-	// TPS 限制. burst 跟著 tps 走 (上限 stress.MaxBatch, 下限 1): burst 太大會讓
-	// 低 tps 的 run 把整批額度一次用光、瞬間打完 (例如 -timeout 10s -tps 3 只跑 0.2s);
-	// 各 transport 以 limiter.Burst() 當送出批量, 確保 WaitN(batch) 不會超過 burst
-	// 而被 rate limiter 直接放行. 平均速率仍由 rate.Limit 決定.
-	var ctx = context.Background()
-	limiter := rate.NewLimiter(rate.Limit(interval), min(stress.MaxBatch, max(1, interval)))
+	// TPS 限制. burst 控制在 ~10ms 流量 (上限 stress.MaxBatch, 下限 1):
+	// 低 tps 時 burst 很小避免瞬間把整批額度打光 (例如 -timeout 10s -tps 3);
+	// 高 tps 時 burst 達 MaxBatch (256), 大幅降低 WaitN 鎖競爭與批次送出 syscall 次數.
+	// 各 transport 以 limiter.Burst() 當送出批量, 確保 WaitN(batch) 不會超過 burst.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	limiter := rate.NewLimiter(rate.Limit(interval), rateBurst(interval))
 
 	// Expected 是 recv 端要累積的「成果數」(Ans/NoAns/Timeout/Other 加總),
 	// 同時也是 SignalDone 的觸發門檻. 單 mode = C*T; -m all 因為四個 protocol
@@ -164,7 +165,17 @@ func main() {
 	for range statusN {
 		select {
 		case <-sigChan:
+			cancel()
 			report(t1, &stress.Result, 2)
+			// In fake mode, let workers close their AF_PACKET rings in parallel
+			// so Linux RCU coalesces all synchronize_net() calls into a single
+			// grace period (~15ms) instead of closing them serially in exit_files().
+			if fakeIF != "" {
+				select {
+				case <-stress.DoneChan:
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
 			return
 		case s := <-stress.StatusChan:
 			if s > combined {
@@ -248,6 +259,14 @@ func hostPort(ip string, port int) string {
 		return fmt.Sprintf("[%s]:%d", ip, port)
 	}
 	return fmt.Sprintf("%s:%d", ip, port)
+}
+
+// rateBurst sizes the token-bucket burst (and per-worker send batch) to roughly
+// 10ms of traffic, clamped to [1, stress.MaxBatch]. Low TPS stays smooth (no
+// big upfront burst that ruins -timeout), while high TPS batches up to MaxBatch
+// frames per syscall / limiter acquisition.
+func rateBurst(tps int) int {
+	return min(stress.MaxBatch, max(1, tps/100))
 }
 
 // safeDiv returns a/b, or 0 when the result would be NaN or ±Inf (b == 0, as
