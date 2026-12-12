@@ -1,0 +1,53 @@
+name: rust-release-windows
+
+# 手動觸發：在 windows runner 上編 Rust 版 dotbomb（需 Npcap SDK），
+# 打包成 dotbomb_rust_<ver>_windows-amd64.zip 並上傳到指定 tag 的 GitHub Release。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and upload to (e.g. v1.2.8)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      NPCAP_SDK_URL: https://npcap.com/dist/npcap-sdk-1.15.zip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Fetch Npcap SDK
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri $env:NPCAP_SDK_URL -OutFile npcap-sdk.zip
+          Expand-Archive npcap-sdk.zip -DestinationPath "$env:RUNNER_TEMP\npcap-sdk"
+          "LIBPCAP_LIBDIR=$env:RUNNER_TEMP\npcap-sdk\Lib\x64" | Out-File -FilePath $env:GITHUB_ENV -Append
+          # wpcap.dll 不在 runner 上，pcap build.rs 無法探測版本，明確指定 Npcap 對應的 libpcap 版本
+          "LIBPCAP_VER=1.10.0" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build
+        shell: pwsh
+        working-directory: rust
+        env:
+          VERSION: ${{ inputs.tag }}
+          RUSTFLAGS: -C target-feature=+crt-static
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package and upload
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          $ver = $env:TAG -replace '^v', ''
+          $zip = "dotbomb_rust_${ver}_windows-amd64.zip"
+          Compress-Archive -Path rust\target\x86_64-pc-windows-msvc\release\dotbomb.exe -DestinationPath $zip
+          gh release upload $env:TAG $zip --clobber
