@@ -1,0 +1,44 @@
+[package]
+name = "dotbomb"
+version = "1.2.7"
+edition = "2024"
+description = "DNS stress-test CLI supporting UDP, DNSSEC, TCP, DoT, DoH, and zero-libpcap raw fake-source injection"
+build = "build.rs"
+
+[[bin]]
+name = "dotbomb"
+path = "src/main.rs"
+
+[dependencies]
+base64 = "0.22"
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "http2"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+socket2 = { version = "0.5", features = ["all"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+# Non-Linux (macOS / Windows) uses libpcap / Npcap for L2 fake-source & ARP/NDP.
+# Linux intentionally omits pcap and uses pure-Rust AF_PACKET (TPACKET_V2 TX_RING / sendmmsg).
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+pcap = "2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto"] }
+rcgen = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
